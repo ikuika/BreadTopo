@@ -1,0 +1,19 @@
+{
+  "command": ["train", "yolo"],
+  "dataset_id": "seg4k-v1",
+  "args": [
+    "--data", "data/seg4k/data.yaml",
+    "--model", "yolo11s-seg.pt",
+    "--epochs", "100",
+    "--patience", "100",
+    "--imgsz", "1280",
+    "--batch", "16",
+    "--device", "0",
+    "--workers", "4",
+    "--cache", "ram",
+    "--amp",
+    "--no-plots",
+    "--project", "runs",
+    "--name", "seg4k_reproduction"
+  ]
+}

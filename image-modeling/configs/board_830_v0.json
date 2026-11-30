@@ -1,0 +1,27 @@
+{
+  "name": "830-standard-physical",
+  "profile": "../../board-map/profiles/830-standard.json",
+  "unit": "mm",
+  "pitch_mm": 2.54,
+  "shell": {
+    "length": 165.1,
+    "width": 54.6,
+    "thickness": 8.5,
+    "corner_radius": 2.0
+  },
+  "hole": {
+    "mouth": 1.0,
+    "bore": 0.85,
+    "countersink_depth": 0.3,
+    "floor": 0.6
+  },
+  "center_trench": {
+    "width": 2.0,
+    "depth": 6.0
+  },
+  "rail_recess": {
+    "enabled": true,
+    "depth": 0.4,
+    "margin": 1.4
+  }
+}
