@@ -6,6 +6,16 @@
       "source": "LICENSE"
     },
     {
+      "path": "assets/readme/bc-tracing.png",
+      "sha256": "58e68784d88734a2e24fd9caa252b793ef433384f4e3f66e22686017e9876818",
+      "source": "assets/readme/bc-tracing.png"
+    },
+    {
+      "path": "assets/readme/seg-pairing.png",
+      "sha256": "efaca0f52c4069086c5cd35f062b8e6d1dccb959782b823daac4b9fd942b53c1",
+      "source": "assets/readme/seg-pairing.png"
+    },
+    {
       "path": "board-map/boardmap/__init__.py",
       "sha256": "0c0afaaec21cd331110e24e734df091f33637c8ae0c042e31d6f42ba3b16c1ac",
       "source": "board-map/boardmap/__init__.py"
@@ -407,8 +417,13 @@
     },
     {
       "path": "README.md",
-      "sha256": "68ebe795a3a2ffda2358a0905a14bd16bc6d4903c19409a290f7ab0d5a721d3f",
+      "sha256": "a8daf6940a03491cfeb52b9e7253e375a1248b2136f870c87d3d925ca40cc388",
       "source": "configs/public-inference-readme.md"
+    },
+    {
+      "path": "README.zh-CN.md",
+      "sha256": "c6b9f1060db5403a6c99cf810bfca42f3756ea167edfb84da1a79a8e5a8f0b14",
+      "source": "configs/public-inference-readme-zh-CN.md"
     },
     {
       "path": "TRAINING.md",
@@ -419,5 +434,5 @@
   "profile": "combined",
   "schema_version": 1,
   "source_dirty": false,
-  "source_revision": "03b8ff06462570b90d5501285b777bc3b48eda45"
+  "source_revision": "b067a0fc71c1e1624c9179cb8f58039b1c692206"
 }
