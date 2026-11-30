@@ -37,7 +37,7 @@ python3.12 -m venv .venv
 
 ## 跳线分割
 
-使用 `jumper-seg4k-v1` 数据包。训练 YAML 的 `path` 应指向数据包的绝对路径，或者省略 `path` 并把 YAML 放在数据包根目录。保留原有 train、val、test 目录和类别配置。
+使用 `jumper-segmentation` 数据包。训练 YAML 的 `path` 应指向数据包的绝对路径，或者省略 `path` 并把 YAML 放在数据包根目录。保留原有 train、val、test 目录和类别配置。
 
 ```bash
 .venv/bin/python -m mvctl --public-training train yolo \
@@ -69,13 +69,13 @@ B1 配方记录历史训练的目标参数。用本地设备、实际训练数�
 
 训练入口优先使用索引中的 `split` 字段。旧索引没有该字段时，继续按历史场景组 6/7 作为 val/test，其余组用于 train。
 
-也可以使用已整理的 `jumper-bc-color-index-v5` 数据包。从数据包根目录运行，使索引里的相对路径解析到包内的 `images/` 和 `masks/`：
+也可以使用已整理的 `jumper-tracing` 数据包。从数据包根目录运行，使索引里的相对路径解析到包内的 `images/` 和 `masks/`：
 
 先设置源码、数据包和输出的绝对路径：
 
 ```bash
 source_dir=/path/to/breadtopo-source
-dataset_dir=/path/to/jumper-bc-color-index-v5
+dataset_dir=/path/to/jumper-tracing
 output_dir=/path/to/new-bc-run
 mkdir -p "$output_dir"
 cd "$dataset_dir"

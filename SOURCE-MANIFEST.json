@@ -62,7 +62,7 @@
     },
     {
       "path": "configs/public-model-catalog.json",
-      "sha256": "13c289fd81484a9af502de7745faed79962f7e8dcb61277d4f1ce45a1bc69846",
+      "sha256": "c8fd2e9f538844e70dc46a67027f4281f73a845af942b5780dd48815da2532c7",
       "source": "configs/public-model-catalog.json"
     },
     {
@@ -222,7 +222,7 @@
     },
     {
       "path": "configs/public-training-readme.md",
-      "sha256": "a434d12677e2a8b08aae22b625aad9fafff9e955a6d56d4698940c0d577046df",
+      "sha256": "ab7e50b29bfa6eaa89ae01b38f5f9d59d04547e8dcf244404d00ddfa9d4b98c1",
       "source": "configs/public-training-readme.md"
     },
     {
@@ -407,17 +407,17 @@
     },
     {
       "path": "README.md",
-      "sha256": "22f33f6a7f2f318a1d88a3a175700ad9a2646c1a0a2de7a317d52f7d8c3707c0",
+      "sha256": "68ebe795a3a2ffda2358a0905a14bd16bc6d4903c19409a290f7ab0d5a721d3f",
       "source": "configs/public-inference-readme.md"
     },
     {
       "path": "TRAINING.md",
-      "sha256": "a434d12677e2a8b08aae22b625aad9fafff9e955a6d56d4698940c0d577046df",
+      "sha256": "ab7e50b29bfa6eaa89ae01b38f5f9d59d04547e8dcf244404d00ddfa9d4b98c1",
       "source": "configs/public-training-readme.md"
     }
   ],
   "profile": "combined",
   "schema_version": 1,
   "source_dirty": false,
-  "source_revision": "8abdbed519de4cdc2b33318a3f8f9639bc582879"
+  "source_revision": "03b8ff06462570b90d5501285b777bc3b48eda45"
 }

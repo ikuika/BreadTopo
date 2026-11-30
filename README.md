@@ -31,8 +31,8 @@ Local files must also match the SHA-256 values in the catalog. Models and datase
 | Jumper instance segmentation model | [jumper-instance-segmentation](https://huggingface.co/BreadTopo/jumper-instance-segmentation) |
 | Jumper endpoint pose model | [jumper-endpoint-pose](https://huggingface.co/BreadTopo/jumper-endpoint-pose) |
 | Jumper trace policy | [jumper-trace-policy](https://huggingface.co/BreadTopo/jumper-trace-policy) |
-| Segmentation dataset | [jumper-seg4k-v1](https://huggingface.co/datasets/BreadTopo/jumper-seg4k-v1) |
-| BC tracing dataset | [jumper-bc-color-index-v5](https://huggingface.co/datasets/BreadTopo/jumper-bc-color-index-v5) |
+| Segmentation dataset | [jumper-segmentation](https://huggingface.co/datasets/BreadTopo/jumper-segmentation) |
+| BC tracing dataset | [jumper-tracing](https://huggingface.co/datasets/BreadTopo/jumper-tracing) |
 
 See `TRAINING.md` for data generation, training, and BC indexing.
 

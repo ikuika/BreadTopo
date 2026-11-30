@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "version_scheme": "GENERATION.REVISION",
-  "preparation_status": "draft-not-yet-published",
+  "preparation_status": "published",
   "models": {
     "seg": {
       "model_id": "jumper-seg-b1-v1",
@@ -9,7 +9,7 @@
       "display_name": "B1 跳线实例分割",
       "repo_id": "BreadTopo/jumper-instance-segmentation",
       "release_version": "1.0",
-      "revision": null,
+      "revision": "cc59eee44ed96ea2644ebb5700d1a0e584894e5d",
       "filename": "model.pt",
       "sha256": "f3017c5214ec299c2c1f35923d555fc2c05491cac004267d747f117e217e232a",
       "license": "AGPL-3.0"
@@ -20,7 +20,7 @@
       "display_name": "跳线端点 pose",
       "repo_id": "BreadTopo/jumper-endpoint-pose",
       "release_version": "1.0",
-      "revision": null,
+      "revision": "964255501c30d1488fe417bbb3a43152ab1a47e1",
       "filename": "model.pt",
       "sha256": "015d9b520f432c5942396658ffbcecaa9a10f97fc7264c760f018fc90c8b7e83",
       "license": "AGPL-3.0"
@@ -31,7 +31,7 @@
       "display_name": "BC v7 32 桶跳线追踪",
       "repo_id": "BreadTopo/jumper-trace-policy",
       "release_version": "1.0",
-      "revision": null,
+      "revision": "a5f2639ed028c36b158eaeea62cbc1b69b1d0019",
       "filename": "model.pt",
       "sha256": "c7afb9a751e93483bdeeb979f5216371261e068afc463b16fa1865b1f31870a5",
       "license": "AGPL-3.0",
@@ -39,8 +39,15 @@
     }
   },
   "route_dependencies": {
-    "seg": ["seg", "pose"],
-    "bc": ["policy", "pose", "seg"],
+    "seg": [
+      "seg",
+      "pose"
+    ],
+    "bc": [
+      "policy",
+      "pose",
+      "seg"
+    ],
     "board": []
   }
 }
