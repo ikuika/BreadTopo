@@ -41,13 +41,14 @@ def load_public_catalog(path: Path | None = None) -> dict:
         raise ValueError(f"{source}: 需要公开模型目录 schema_version=1")
 
     models = document.get("models")
-    if not isinstance(models, dict) or set(models) != set(PUBLIC_ROLES):
-        raise ValueError(f"{source}: models 必须且只能包含 {', '.join(PUBLIC_ROLES)}")
+    if (not isinstance(models, dict) or not models
+            or not set(models).issubset(PUBLIC_ROLES)):
+        raise ValueError(
+            f"{source}: models 必须是非空的公开职责子集：{', '.join(PUBLIC_ROLES)}")
 
     repos: set[str] = set()
     model_ids: set[str] = set()
-    for role in PUBLIC_ROLES:
-        model = models[role]
+    for role, model in models.items():
         if not isinstance(model, dict):
             raise ValueError(f"{source}: models.{role} 必须是对象")
         if model.get("task") != ROLE_TASKS[role]:
@@ -86,9 +87,32 @@ def load_public_catalog(path: Path | None = None) -> dict:
     }
     if dependencies != expected_dependencies:
         raise ValueError(f"{source}: route_dependencies 与公开 GUI 模型契约不一致")
-    if models["policy"].get("mask_input") != "instance":
+    for route, primary in (("seg", "seg"), ("bc", "policy")):
+        if primary in models and not set(expected_dependencies[route]).issubset(models):
+            raise ValueError(
+                f"{source}: {primary} 角色缺少路线依赖："
+                f"{', '.join(expected_dependencies[route])}")
+    if "policy" in models and models["policy"].get("mask_input") != "instance":
         raise ValueError(f"{source}: 公开 BC 权重必须声明 mask_input=instance")
     return document
+
+
+def public_roles(catalog_path: Path | None = None) -> tuple[str, ...]:
+    """Return the model roles present in this public source slice."""
+    models = load_public_catalog(catalog_path)["models"]
+    return tuple(role for role in PUBLIC_ROLES if role in models)
+
+
+def public_routes(catalog_path: Path | None = None) -> tuple[str, ...]:
+    """Return GUI routes that are fully backed by this public source slice."""
+    roles = set(public_roles(catalog_path))
+    routes = []
+    if {"seg", "pose"}.issubset(roles):
+        routes.append("seg")
+    if {"policy", "seg", "pose"}.issubset(roles):
+        routes.append("bc")
+    routes.append("board")
+    return tuple(routes)
 
 
 def public_model_entry(role: str, local_path: str | Path | None = None, *,
@@ -96,7 +120,10 @@ def public_model_entry(role: str, local_path: str | Path | None = None, *,
     """Resolve one allowlisted weight locally or from its immutable HF commit."""
     if role not in PUBLIC_ROLES:
         raise ValueError(f"未知公开模型职责：{role}")
-    model = load_public_catalog(catalog_path)["models"][role]
+    models = load_public_catalog(catalog_path)["models"]
+    if role not in models:
+        raise ValueError(f"公开源码切片的模型目录不包含职责：{role}")
+    model = models[role]
     if local_path is not None:
         path = Path(local_path).expanduser().resolve()
         if not path.is_file():

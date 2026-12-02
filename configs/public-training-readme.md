@@ -69,7 +69,7 @@ B1 配方记录历史训练的目标参数。用本地设备、实际训练数�
 
 训练入口优先使用索引中的 `split` 字段。旧索引没有该字段时，继续按历史场景组 6/7 作为 val/test，其余组用于 train。
 
-也可以使用已整理的 `jumper-tracing` 数据包。从数据包根目录运行，使索引里的相对路径解析到包内的 `images/` 和 `masks/`：
+也可以使用已整理的 [`jumper-tracing` 数据集](https://huggingface.co/datasets/BreadTopo/jumper-tracing)。下面的 1.1 配方从随机初始化训练，不加载旧策略权重。它使用训练集和验证集，保留 test 集用于最终评估。从数据包根目录运行，使索引里的相对路径解析到包内的 `images/` 和 `masks/`：
 
 先设置源码、数据包和输出的绝对路径：
 
@@ -77,13 +77,22 @@ B1 配方记录历史训练的目标参数。用本地设备、实际训练数�
 source_dir=/path/to/breadtopo-source
 dataset_dir=/path/to/jumper-tracing
 output_dir=/path/to/new-bc-run
-mkdir -p "$output_dir"
+mkdir -p "$output_dir/checkpoints" "$output_dir/record"
 cd "$dataset_dir"
 cat index/train.jsonl index/val.jsonl > "$output_dir/input.jsonl"
 PYTHONPATH="$source_dir" "$source_dir/.venv/bin/python" -m mvctl --public-training train bc \
-  --index "$output_dir/input.jsonl" --out "$output_dir" \
-  --bins 32 --identity-channel --mask-input instance --device cpu \
-  --record-dir "$output_dir"
+  --index "$output_dir/input.jsonl" --out "$output_dir/checkpoints" \
+  --epochs 4 --patience 4 --batch 256 --workers 8 --lr 0.0003 \
+  --warmup-epochs 1 --seed 2 --bins 32 --center 5 \
+  --identity-channel --mask-input instance --identity-mask-mix 0 \
+  --identity-dropout 0.20 --identity-gap 0.25 --identity-neighbor 0 \
+  --perturb-history --crossing-hard --crossing-ratio 0.8 --crossing-repeat 4 \
+  --crossing-path-px 28 --crossing-min-angle 12 --crossing-max-angle 60 \
+  --no-crossing-include-same-color --crossing-low-chroma-weight 1 \
+  --path-dropout 0.1 --color-jitter 0.06 --backtrack-ratio 0 \
+  --save-every-epoch --device xpu --record-dir "$output_dir/record"
 ```
 
-该示例从头训练一个新的策略。复现已发布模型的训练还需要对应的初始化权重和训练参数。训练中用 val 选择 checkpoint。保留数据包的 test，供最终评测。
+这条命令对应 BC 1.1 的训练配方：六通道输入包含 RGB、历史路径、候选出口热图和目标线实例掩膜；32 个方向桶之外还有跳跃与停止动作。`--identity-dropout` 与 `--identity-gap` 训练时扰动身份掩膜，以降低策略对完美掩膜的依赖。命令刻意不传 `--init-weights`，所以模型从随机初始化开始。
+
+该命令与 1.1 记录一致，使用 Intel XPU；如果改用 CPU 或 CUDA，训练可以继续运行，但权重可能因设备与软件版本而不同。训练只读取 train 和 val。1.1 的 checkpoint 在最终 test 前预先固定为第 3 轮；其他重训应按预先确定的规则使用 val 选 checkpoint，不要在反复比较时使用 test。BC 1.1 的最终合成测试结果为严格孔对 F1 **0.7524**（94 张图），使用真值板面孔位、预测端点和预测实例掩膜。旧发行版 F1 为 0.7771；1.1 相对它的差值为 −2.47 个百分点，95% 区间为 −5.42 至 +0.45 个百分点（配对 bootstrap 100,000 次，种子 `20261202`）。该区间衡量固定测试图像上的不确定性，不涵盖随机种子带来的训练差异。

@@ -451,6 +451,12 @@ def _args():
                         help="覆盖默认 5mm 最小弯曲半径（发夹族默认 2.8mm）")
     parser.add_argument("--photo-shadow-ratio", type=float, default=0.0,
                         help="追加低 elevation 小面积主光的概率，制造照片样清晰投影阴影")
+    parser.add_argument("--focus-fstop", type=float, default=None, metavar="F",
+                        help="启用景深，指定光圈 f 值；默认关闭")
+    parser.add_argument("--focus-height", type=float, default=0.0, metavar="MM",
+                        help="对焦平面相对板面高度（毫米）")
+    parser.add_argument("--light-warmth", type=float, default=0.0, metavar="W",
+                        help="灯光暖色偏移，范围 -1 到 1，默认 0")
     parser.add_argument("--denoise", action=argparse.BooleanOptionalAction, default=False,
                         help="是否启用降噪；实测降噪每张多耗 2.2 s 且画面无可见差异，默认关闭")
     parser.add_argument("--board-model", choices=("v1", "v2"), default="v2")
@@ -458,6 +464,10 @@ def _args():
     parser.add_argument("--texture", type=Path)
     parser.add_argument("--save-blend", action="store_true")
     options = parser.parse_args(argv)
+    if options.focus_fstop is not None and options.focus_fstop <= 0:
+        parser.error("--focus-fstop 必须大于 0")
+    if not -1 <= options.light_warmth <= 1:
+        parser.error("--light-warmth 必须在 -1 到 1 之间")
     if options.stride < 1:
         parser.error("stride 必须为正数")
     if min(options.resolution) < 256 or options.samples < 1 or options.count < 1 or options.start_index < 0:
@@ -574,6 +584,16 @@ def _capture(options, scene, spec, board, world_holes, board_corners, board_surf
     if options.framing == "components" and component_vertices:
         bounds = board_bounds + _box_corners(component_vertices)
     camera, pose = _camera(scene, rng, bounds, top_z, must_fit=board_bounds)
+    if options.focus_fstop is not None:
+        camera.data.dof.use_dof = True
+        target = Vector((0.0, 0.0, top_z + options.focus_height / 1000.0))
+        camera.data.dof.focus_distance = max(0.001, -(camera.matrix_world.inverted() @ target).z)
+        camera.data.dof.aperture_fstop = options.focus_fstop
+    if options.light_warmth:
+        for obj in objects:
+            if obj.type == "LIGHT":
+                obj.data.color = (1.0, 1.0 - 0.12 * abs(options.light_warmth),
+                                  1.0 - 0.25 * max(0.0, options.light_warmth)) if options.light_warmth > 0 else (1.0 + 0.25 * options.light_warmth, 1.0 + 0.12 * options.light_warmth, 1.0)
     projection = CameraProjection(scene, camera)
     image_path = out / "images" / f"{name}.png"
     meta = {
@@ -583,7 +603,8 @@ def _capture(options, scene, spec, board, world_holes, board_corners, board_surf
                                  "look": scene.view_settings.look, "exposure": exposure,
                                  "hairpin_ratio": options.hairpin_ratio,
                                  "min_bend_radius_mm": options.min_bend_radius, **lighting},
-        "post": {},
+        "post": {"focus_fstop": options.focus_fstop, "focus_height_mm": options.focus_height,
+                 "light_warmth": options.light_warmth},
     }
     data = labels.build_labels(scene, camera, board, spec, world_holes, board_corners, meta)
     stamp("labels")

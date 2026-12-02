@@ -28,12 +28,12 @@
     "policy": {
       "model_id": "jumper-bc-v7-32bin-v1",
       "task": "jumper-trace-policy",
-      "display_name": "BC v7 32 桶跳线追踪",
+      "display_name": "跳线追踪策略 1.1",
       "repo_id": "BreadTopo/jumper-trace-policy",
-      "release_version": "1.0",
-      "revision": "a5f2639ed028c36b158eaeea62cbc1b69b1d0019",
+      "release_version": "1.1",
+      "revision": "a310a7eff5e311c18b4d5354aba1133d6543b887",
       "filename": "model.pt",
-      "sha256": "c7afb9a751e93483bdeeb979f5216371261e068afc463b16fa1865b1f31870a5",
+      "sha256": "9f72506a3b57c0cf1f273c925a867ef3f98768c318753e446fe0e07c8167092f",
       "license": "AGPL-3.0",
       "mask_input": "instance"
     }

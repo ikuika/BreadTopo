@@ -73,12 +73,12 @@ Board 检测孔位。Seg 结合端点检测和实例掩膜对跳线端点进行�
 
 以下两项评测使用同一冻结测试集的 94 张合成图、真值板面孔位和模型预测的端点；BC 额外使用预测实例掩膜。两条路线使用的推理设置不同，包括图像尺寸，请结合各自协议理解结果。它们不能代表真实照片上的完整端到端性能。
 
-| 路线 | 严格孔对 F1 | 整图孔对集合完全正确 | 评测 ID |
-| --- | ---: | ---: | --- |
-| 分割辅助配对 | 0.7164 | 51/94（54.26%） | `seg-pairs-83236eb4c2852991` |
-| BC 追踪 | 0.7771 | 47/94（50.00%） | `bc-pairs-8071319897679f94` |
+| 路线 | 严格孔对 F1 | 整图孔对集合完全正确 |
+| --- | ---: | ---: |
+| 分割辅助配对 | 0.7164 | 51/94（54.26%） |
+| BC 追踪 1.1 | 0.7524 | 47/94（50.00%） |
 
-指标版本为 `strict-hole-pairs-v2`。预测孔对的两个孔号都与同一真值孔对匹配才算正确；整图完全正确要求预测孔对集合与真值集合完全一致。更多评测条件见下方模型卡。
+预测孔对的两个孔号都与同一真值孔对匹配才算正确；整图完全正确要求预测孔对集合与真值集合完全一致。BC 1.1 从随机初始化开始训练。上一发行版 F1 为 0.7771；在同一 94 张测试图上的配对 bootstrap 中，1.1 的 F1 差值为 −2.47 个百分点，95% 区间为 −5.42 至 +0.45 个百分点。该区间反映图像抽样不确定性，不包含不同训练种子的波动。更多评测条件见模型卡。
 
 ## 模型与数据集
 
@@ -88,7 +88,7 @@ Board 检测孔位。Seg 结合端点检测和实例掩膜对跳线端点进行�
 | --- | --- | --- |
 | [jumper-instance-segmentation](https://huggingface.co/BreadTopo/jumper-instance-segmentation) | 跳线实例分割 | AGPL-3.0 |
 | [jumper-endpoint-pose](https://huggingface.co/BreadTopo/jumper-endpoint-pose) | 端点关键点检测 | AGPL-3.0 |
-| [jumper-trace-policy](https://huggingface.co/BreadTopo/jumper-trace-policy) | 行为克隆追踪 | AGPL-3.0 |
+| [jumper-trace-policy（1.1）](https://huggingface.co/BreadTopo/jumper-trace-policy) | 行为克隆追踪 | AGPL-3.0 |
 
 ### 数据集
 

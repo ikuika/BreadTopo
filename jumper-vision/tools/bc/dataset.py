@@ -89,7 +89,9 @@ class TraceDataset(Dataset):
                  cold_start_ratio: float = 0.0,
                  path_dropout: float = 0.0, color_jitter: float = 0.0,
                  identity_channel: bool = False, identity_mask_mix: float = 0.0,
-                 backtrack_ratio: float = 0.0, walk_residual: bool = False):
+                 backtrack_ratio: float = 0.0, walk_residual: bool = False,
+                 identity_dropout: float = 0.0, identity_gap: float = 0.0,
+                 identity_neighbor: float = 0.0):
         self.size = size
         self.step = step
         self.bins = bins
@@ -100,6 +102,15 @@ class TraceDataset(Dataset):
         self.label_dirs = max(int(bins), ACTION_DIRS)
         self.identity_channel = identity_channel
         self.identity_mask_mix = identity_mask_mix
+        if not 0 <= identity_dropout <= 1 or (identity_dropout and not identity_channel):
+            raise ValueError("identity_dropout 需在 0 到 1 之间，且非零时需要身份通道")
+        self.identity_dropout = identity_dropout
+        if (not 0 <= identity_gap <= 1 or not 0 <= identity_neighbor <= 1
+                or identity_gap + identity_neighbor > 1
+                or ((identity_gap or identity_neighbor) and not identity_channel)):
+            raise ValueError("身份缺口与邻线替换概率之和须在 [0, 1]，且需要身份通道")
+        self.identity_gap = identity_gap
+        self.identity_neighbor = identity_neighbor
         self.perturb_ratio = perturb_ratio
         self.perturb_history = perturb_history
         self.candidate_dropout = candidate_dropout
@@ -147,6 +158,11 @@ class TraceDataset(Dataset):
                     record["start_exit"] = self._start_exit(record)
                     if record["actions"]:
                         self.lines.append(record)
+        self._line_masks: dict[str, dict[str, np.ndarray]] = defaultdict(dict)
+        if identity_neighbor:
+            for record in self.lines:
+                if mask := record.get("mask"):
+                    self._line_masks[record["image"]][mask] = record["points_array"]
         self.corrections: dict[str, list[dict]] = {}
         self.correction_ratio = correction_ratio
         self.correction_resample = correction_resample
@@ -339,6 +355,29 @@ class TraceDataset(Dataset):
             raise ValueError(f"身份通道需要索引带 mask 字段: {record['stem']}")
         return rotate_region(self._load_mask(mask_path), matrix, self.size)[None]
 
+    def _augment_identity(self, identity: np.ndarray, record: dict, position: np.ndarray,
+                          matrix: np.ndarray, index: int) -> np.ndarray:
+        chooser = random.Random(f"identity-corruption:{self.seed}:{self.epoch}:{index}")
+        draw = chooser.random()
+        if draw < self.identity_gap:
+            # 航向对齐后上方是前进方向，缺口覆盖当前位置附近或前方的局部线段。
+            center = self.size // 2 - chooser.randint(-16, 32)
+            half_width = chooser.randint(4, 12)
+            identity[:, max(0, center - half_width):center + half_width, :] = 0
+        elif draw < self.identity_gap + self.identity_neighbor:
+            nearest, distance_sq = None, 32.0 ** 2
+            for path, points in self._line_masks[record["image"]].items():
+                if path == record.get("mask"):
+                    continue
+                candidate = float(np.square(points - position).sum(axis=1).min())
+                if candidate <= distance_sq:
+                    nearest, distance_sq = path, candidate
+            if nearest is not None:
+                replacement = rotate_region(self._load_mask(nearest), matrix, self.size)[None]
+                if replacement.any():
+                    return replacement
+        return identity
+
     def _start_exit(self, record: dict) -> str | None:
         """离起点最近的出口即本次起点，热图里要排除它，但保留对端。"""
         best, best_distance = None, float("inf")
@@ -378,7 +417,10 @@ class TraceDataset(Dataset):
     @property
     def resamples_each_epoch(self) -> bool:
         corrections = self.correction_resample and bool(self.corrections)
-        identity = self.identity_channel and 0 < self.identity_mask_mix < 1
+        identity = self.identity_channel and (
+            0 < self.identity_mask_mix < 1 or 0 < self.identity_dropout < 1
+            or self.identity_gap > 0 or self.identity_neighbor > 0
+        )
         return self.training and (corrections or identity)
 
     def __getitem__(self, index: int) -> dict:
@@ -488,7 +530,18 @@ class TraceDataset(Dataset):
 
         channels = [rgb, path_canvas[None].astype(np.float32), hint[None]]
         if self.identity_channel:
-            channels.append(self._identity(record, correction, matrix))
+            identity = self._identity(record, correction, matrix)
+            dropped = False
+            if self.training and self.identity_dropout:
+                # 独立于动作、纠偏和历史增广的随机流，使配对对照只改变第六通道。
+                chooser = random.Random(f"identity-dropout:{self.seed}:{self.epoch}:{index}")
+                if chooser.random() < self.identity_dropout:
+                    identity.fill(0.0)
+                    dropped = True
+            if (self.training and correction is None and not dropped
+                    and (self.identity_gap or self.identity_neighbor)):
+                identity = self._augment_identity(identity, record, position, matrix, index)
+            channels.append(identity)
         state = np.concatenate(channels, axis=0)
         sample = {
             "state": torch.from_numpy(state),

@@ -7,7 +7,7 @@ import math
 import cv2
 import numpy as np
 
-from mvctl.model_catalog import validate_bc_mask_input
+from bc.checkpoint import validate_bc_mask_input
 from .contracts import round_value as _round_value
 from vision.mask_pairing import assign_endpoints, exit_directions
 

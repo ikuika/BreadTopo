@@ -62,6 +62,8 @@ TASK_MODEL_DEPENDENCIES = {
 BC_TASK = "jumper-trace-policy"
 # BC 运行时在 bc.checkpoint 内联同一张表（训练闭包不能依赖 mvctl），由
 # jumper-vision/tests/test_bc_checkpoint.py 交叉核对，改这里要同步改那边。
+# 掩膜契约校验函数 validate_bc_mask_input 也下沉到 bc.checkpoint，供照片 BC 路线
+# 复用，推理运行时不再导入 mvctl.model_catalog。
 BC_MASK_CHANNELS = {"none": 5, "instance": 6, "instance-union": 6, "semantic-foreground": 6}
 BC_MASK_AUXILIARY = {
     "instance": "jumper-instance-segmentation",
@@ -73,6 +75,15 @@ MODEL_CHECKPOINT_ROLES = {
     "alternate-checkpoint", "checkpoint-duplicate",
 }
 HF_ORGANIZATION = "BreadTopo"
+SOURCE_RELEASE_STATUSES = ("pending", "candidate", "published")
+SOURCE_PROFILE_KINDS = ("inference", "training")
+SOURCE_ROLE_BY_TASK = {
+    "jumper-instance-segmentation": "seg",
+    "jumper-endpoint-pose": "pose",
+    "jumper-trace-policy": "policy",
+}
+SOURCE_VERSION_PATTERN = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)")
+SHA256_PATTERN = re.compile(r"[0-9a-f]{64}")
 
 
 @dataclass
@@ -80,19 +91,6 @@ class ModelCatalog:
     tasks: dict[str, list[str]]
     bc_masks: dict[str, str]
     contracts: dict[str, dict]
-
-
-def validate_bc_mask_input(channels: int, supplied: str, expected: str | None = None,
-                           *, allow_mismatch: bool = False) -> dict | None:
-    """Validate tensor shape and mask semantics independently."""
-    for mask in (supplied, expected):
-        if mask is not None and BC_MASK_CHANNELS.get(mask) != channels:
-            raise ValueError(f"BC checkpoint 有 {channels} 个输入通道，与掩膜契约 {mask} 不兼容")
-    if expected is not None and supplied != expected:
-        if not allow_mismatch:
-            raise ValueError(f"BC 策略要求 {expected}，当前提供 {supplied}")
-        return {"expected": expected, "supplied": supplied}
-    return None
 
 
 def load_catalog(registry_dir: Path) -> ModelCatalog:
@@ -270,6 +268,11 @@ def public_release_errors(registry_dir: Path, runs: dict, catalog: ModelCatalog,
         return [f"public release plan: {exc}"]
 
     errors = []
+    repo_root = registry_dir.parent
+    source_profiles = _load_optional_config(
+        repo_root / "configs/public-source-profiles.json", "public source profiles", errors)
+    public_catalog = _load_optional_config(
+        repo_root / "configs/public-model-catalog.json", "public model catalog", errors)
     target_repositories: dict[str, str] = {}
     plan_status = plan.get("plan_status")
     planned_datasets = plan.get("datasets")
@@ -311,6 +314,7 @@ def public_release_errors(registry_dir: Path, runs: dict, catalog: ModelCatalog,
             errors.append(f"public release plan: duplicate model_id {model_id}")
         by_id[model_id] = model
         _validate_release_metadata(model, f"model {model_id}", errors)
+        _validate_source_release(model, model_id, f"model {model_id}", errors, source_profiles)
         target_repo_id = model.get("target_repo_id")
         _validate_huggingface_target(target_repo_id, f"model {model_id}", errors)
         if isinstance(target_repo_id, str):
@@ -357,6 +361,11 @@ def public_release_errors(registry_dir: Path, runs: dict, catalog: ModelCatalog,
         if not isinstance(dependencies, list) or any(not isinstance(value, str) for value in dependencies):
             errors.append(f"public release plan: {model_id} auxiliary_model_ids must be a string list")
 
+    if source_profiles is not None:
+        _validate_source_profile_index(source_profiles, by_id, errors)
+    if public_catalog is not None:
+        _validate_public_catalog(public_catalog, by_id, errors)
+
     for model_id, model in by_id.items():
         dependencies = model.get("auxiliary_model_ids")
         for dependency in dependencies if isinstance(dependencies, list) else ():
@@ -376,6 +385,172 @@ def public_release_errors(registry_dir: Path, runs: dict, catalog: ModelCatalog,
                     f"public release plan: {model_id} {mask} mask input requires an "
                     f"{required} auxiliary model")
     return errors
+
+
+def _load_optional_config(path: Path, label: str, errors: list[str]) -> dict | None:
+    if not path.is_file():
+        return None
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        errors.append(f"{label}: {exc}")
+        return None
+    if not isinstance(document, dict):
+        errors.append(f"{label}: expected a JSON object")
+        return None
+    return document
+
+
+def _validate_source_release(model: dict, model_id: str, label: str, errors: list[str],
+                             source_profiles: dict | None) -> None:
+    release = model.get("source_release")
+    if not isinstance(release, dict):
+        errors.append(f"public release plan: {label} has no source_release block")
+        return
+    status = release.get("status")
+    if status not in SOURCE_RELEASE_STATUSES:
+        errors.append(f"public release plan: {label} has an invalid source release status")
+    version = release.get("version")
+    if not isinstance(version, str) or not SOURCE_VERSION_PATTERN.fullmatch(version):
+        errors.append(f"public release plan: {label} source_release.version must be MAJOR.MINOR.PATCH")
+    profiles = release.get("profiles")
+    if (not isinstance(profiles, list) or not profiles
+            or any(kind not in SOURCE_PROFILE_KINDS for kind in profiles)
+            or len(set(profiles)) != len(profiles)):
+        errors.append(
+            f"public release plan: {label} source_release.profiles must list inference/training")
+        profiles = []
+    git_sha, tag = release.get("git_sha"), release.get("tag")
+    manifest_sha = release.get("manifest_sha256")
+    dirty = release.get("dirty")
+    if git_sha is not None and (not isinstance(git_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", git_sha)):
+        errors.append(f"public release plan: {label} source_release.git_sha must be a full commit SHA")
+    if tag is not None and (not isinstance(tag, str) or not tag.strip()):
+        errors.append(f"public release plan: {label} source_release.tag must be a non-empty string")
+    if manifest_sha is not None and (
+            not isinstance(manifest_sha, str) or not SHA256_PATTERN.fullmatch(manifest_sha)):
+        errors.append(f"public release plan: {label} source_release.manifest_sha256 must be SHA-256")
+    if dirty is not None and not isinstance(dirty, bool):
+        errors.append(f"public release plan: {label} source_release.dirty must be a boolean")
+    if status == "published":
+        if git_sha is None:
+            errors.append(f"public release plan: {label} published source release has no git_sha")
+        if not isinstance(tag, str) or not tag.strip():
+            errors.append(f"public release plan: {label} published source release has no tag")
+        elif isinstance(version, str) and tag != f"v{version}":
+            errors.append(f"public release plan: {label} source tag must be v{version}")
+        if manifest_sha is None:
+            errors.append(f"public release plan: {label} published source release has no manifest_sha256")
+        if dirty is not False:
+            errors.append(f"public release plan: {label} published source release must be clean")
+    if source_profiles is None:
+        return
+    config_models = source_profiles.get("models")
+    if not isinstance(config_models, dict):
+        return
+    entry = config_models.get(model_id)
+    if not isinstance(entry, dict):
+        errors.append(f"public release plan: {label} is missing from the source profile config")
+        return
+    config_version = source_profiles.get("release_version")
+    if version != config_version:
+        errors.append(
+            f"public release plan: {label} source version does not match "
+            f"configs/public-source-profiles.json release_version")
+    profile_kinds = [kind for kind in SOURCE_PROFILE_KINDS if kind in entry]
+    if profiles and set(profiles) != set(profile_kinds):
+        errors.append(
+            f"public release plan: {label} source profiles do not match "
+            f"configs/public-source-profiles.json")
+    role = SOURCE_ROLE_BY_TASK.get(model.get("task"))
+    if role is not None and entry.get("roles") != [role]:
+        errors.append(
+            f"public release plan: {label} source roles do not match its task role {role}")
+
+
+def _validate_source_profile_index(config: dict, by_id: dict[str, dict],
+                                   errors: list[str]) -> None:
+    if config.get("schema_version") != 1:
+        errors.append("public source profiles: schema_version must be 1")
+    version = config.get("release_version")
+    if not isinstance(version, str) or not SOURCE_VERSION_PATTERN.fullmatch(version):
+        errors.append("public source profiles: release_version must be MAJOR.MINOR.PATCH")
+    models = config.get("models")
+    if not isinstance(models, dict):
+        errors.append("public source profiles: models must be an object")
+        return
+    for model_id, entry in models.items():
+        label = f"public source profiles: model {model_id}"
+        if model_id not in by_id:
+            errors.append(f"{label} is not registered in the release plan")
+        if not isinstance(entry, dict):
+            errors.append(f"{label} must be an object")
+            continue
+        roles = entry.get("roles")
+        if (not isinstance(roles, list) or len(roles) != 1
+                or roles[0] not in SOURCE_ROLE_BY_TASK.values()):
+            errors.append(f"{label} requires exactly one source role")
+        elif model_id in by_id:
+            expected = SOURCE_ROLE_BY_TASK.get(by_id[model_id].get("task"))
+            if expected is not None and roles[0] != expected:
+                errors.append(f"{label} role conflicts with its release plan task")
+        for kind in SOURCE_PROFILE_KINDS:
+            profile = entry.get(kind)
+            if not isinstance(profile, dict):
+                errors.append(f"{label} requires a {kind} profile")
+                continue
+            if profile.get("base") != kind:
+                errors.append(f"{label} {kind} base must be {kind}")
+            remove = profile.get("remove")
+            if (not isinstance(remove, list)
+                    or any(not isinstance(item, str) or not item for item in remove)
+                    or len(set(remove)) != len(remove)):
+                errors.append(f"{label} {kind} remove must be a unique string list")
+
+
+def _validate_public_catalog(catalog: dict, by_id: dict[str, dict], errors: list[str]) -> None:
+    if catalog.get("schema_version") != 1:
+        errors.append("public model catalog: schema_version must be 1")
+    models = catalog.get("models")
+    if not isinstance(models, dict) or not models:
+        errors.append("public model catalog: models must be a non-empty object")
+        return
+    seen_models: set[str] = set()
+    for role, entry in models.items():
+        label = f"public model catalog: role {role}"
+        if not isinstance(entry, dict):
+            errors.append(f"{label} must be an object")
+            continue
+        model_id = entry.get("model_id")
+        model = by_id.get(model_id) if isinstance(model_id, str) else None
+        if model is None:
+            errors.append(f"{label} advertises a model outside the release plan")
+            continue
+        if model_id in seen_models:
+            errors.append(f"public model catalog: duplicate model_id {model_id}")
+        seen_models.add(model_id)
+        pin = model.get("huggingface") if isinstance(model.get("huggingface"), dict) else {}
+        if entry.get("task") != model.get("task"):
+            errors.append(f"{label} task does not match the release plan")
+        if (entry.get("repo_id") != model.get("target_repo_id")
+                or entry.get("repo_id") != pin.get("repo_id")):
+            errors.append(f"{label} repo_id does not match the release plan")
+        if entry.get("release_version") != model.get("release_version"):
+            errors.append(f"{label} release_version does not match the release plan")
+        if entry.get("license") != model.get("license"):
+            errors.append(f"{label} license does not match the release plan")
+        if entry.get("revision") != pin.get("revision"):
+            errors.append(f"{label} revision does not match the Hugging Face pin")
+        pinned_files = {item.get("sha256"): item.get("path")
+                        for item in pin.get("files", []) if isinstance(item, dict)}
+        sha = entry.get("sha256")
+        if sha not in pinned_files:
+            errors.append(f"{label} sha256 is not pinned in the release plan")
+        elif entry.get("filename") != pinned_files[sha]:
+            errors.append(f"{label} filename does not match the pinned weight path")
+    dependencies = catalog.get("route_dependencies")
+    if not isinstance(dependencies, dict):
+        errors.append("public model catalog: route_dependencies must be an object")
 
 
 def _dataset_index(registry_dir: Path) -> dict:

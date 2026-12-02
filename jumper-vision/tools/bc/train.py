@@ -35,6 +35,19 @@ from .checkpoint import (
 from .model import TracePolicy, policy_from_checkpoint, widen_action_head, widen_head_window, widen_input
 
 
+def lr_factor(epoch: int, epochs: int, warmup_epochs: int = 0) -> float:
+    """线性 warmup 到基准 lr，随后余弦退火到 0；warmup 为 0 时与旧余弦日程一致。
+
+    逐轮粒度下从 lr/(N+1) 起步，第 N 轮达到基准 lr：N=1 时首轮为 lr/2。
+    """
+    if warmup_epochs > 0:
+        if epoch < warmup_epochs:
+            return (epoch + 1) / (warmup_epochs + 1)
+        progress = (epoch - warmup_epochs) / max(1, epochs - warmup_epochs)
+        return 0.5 * (1.0 + math.cos(math.pi * progress))
+    return 0.5 * (1.0 + math.cos(math.pi * epoch / max(1, epochs)))
+
+
 def _loader(index: Path, batch: int, workers: int, training: bool, bins: int = ACTION_DIRS,
             perturb_history: bool = True, corrections: Path | None = None,
             correction_ratio: float = 0.35, focused_correction_ratio: float = 0.0,
@@ -51,7 +64,8 @@ def _loader(index: Path, batch: int, workers: int, training: bool, bins: int = A
     persistent = workers > 0 and not dataset.resamples_each_epoch
     return DataLoader(dataset, batch_size=batch, shuffle=False, sampler=sampler,
                       num_workers=workers, pin_memory=True,
-                      persistent_workers=persistent, drop_last=training)
+                      persistent_workers=persistent, drop_last=training,
+                      generator=torch.Generator().manual_seed(seed))
 
 
 def _new_accumulator(device: str, classes: int) -> dict:
@@ -203,6 +217,12 @@ def main() -> None:
                         help="方向桶数；jump/terminate 追加在最后（8 桶时动作共 10 类，"
                              "32 桶时共 34 类，11.25 度一档；64 桶时共 66 类，5.625 度一档）")
     parser.add_argument("--init-weights", type=Path, help="以已有策略权重初始化短训")
+    parser.add_argument("--resume", type=Path,
+                        help="从本脚本写出的 last.pt 忠实续训：恢复模型、优化器、调度器、"
+                             "已训轮次和早停计数；与 --init-weights 互斥")
+    parser.add_argument("--warmup-epochs", type=int, default=0,
+                        help="前 N 轮从 lr/(N+1) 线性升温、第 N 轮达到 --lr，随后余弦退火到 0；"
+                             "0 表示不开 warmup，与旧日程一致")
     parser.add_argument("--walk-residual", action="store_true",
                         help="冻结已有 CNN BC，只训练走路方向的桶内 sin/cos 残差")
     parser.add_argument("--walk-residual-batches", type=int,
@@ -249,6 +269,12 @@ def main() -> None:
                         help="增加第 6 通道：目标线实例掩膜（索引需带 mask 字段；纠偏样本需带自身 mask）")
     parser.add_argument("--identity-mask-mix", type=float, default=0.0,
                         help="身份通道改用 mask_truth 真值掩膜的概率；其余用索引 mask（预测掩膜）")
+    parser.add_argument("--identity-dropout", type=float, default=0.0,
+                        help="仅训练时将整个第六通道置零的概率，专家和纠偏条目均适用")
+    parser.add_argument("--identity-gap", type=float, default=0.0,
+                        help="专家状态保留身份通道时，删除局部横带的概率")
+    parser.add_argument("--identity-neighbor", type=float, default=0.0,
+                        help="专家状态保留身份通道时，替换成附近邻线实例的概率")
     parser.add_argument("--mask-input", choices=MASK_INPUT_CHOICES,
                         help="checkpoint 第 6 通道的语义；identity-channel 默认 instance，特殊掩膜需显式声明")
     parser.add_argument("--backtrack-ratio", type=float, default=0.0,
@@ -283,8 +309,27 @@ def main() -> None:
         parser.error("--cold-start-ratio 必须在 0 到 1 之间")
     if not 0 <= options.identity_mask_mix <= 1:
         parser.error("--identity-mask-mix 必须在 0 到 1 之间")
+    if not 0 <= options.identity_dropout <= 1 or (options.identity_dropout and not options.identity_channel):
+        parser.error("--identity-dropout 需在 0 到 1 之间，且非零时需要 --identity-channel")
+    if options.identity_dropout and options.walk_residual:
+        parser.error("--identity-dropout 仅用于动作策略训练")
+    if (not 0 <= options.identity_gap <= 1 or not 0 <= options.identity_neighbor <= 1
+            or options.identity_gap + options.identity_neighbor > 1):
+        parser.error("--identity-gap 与 --identity-neighbor 均须非负且总和不超过 1")
+    identity_corruption = {
+        "identity_gap": options.identity_gap,
+        "identity_neighbor": options.identity_neighbor,
+    }
+    if any(identity_corruption.values()) and (not options.identity_channel or options.walk_residual):
+        parser.error("身份缺口和邻线替换需要 --identity-channel，且仅用于动作策略")
     if not 0 <= options.backtrack_ratio <= 1:
         parser.error("--backtrack-ratio 必须在 0 到 1 之间")
+    if options.resume and options.init_weights:
+        parser.error("--resume 与 --init-weights 互斥：续训恢复优化器状态，初始化只载入权重")
+    if options.resume and options.walk_residual:
+        parser.error("--resume 不支持 --walk-residual")
+    if not 0 <= options.warmup_epochs < options.epochs:
+        parser.error("--warmup-epochs 必须满足 0 <= warmup < epochs")
     if options.center < 3 or options.center % 2 == 0:
         parser.error("--center 必须是大于等于 3 的奇数")
     if not 0 <= options.crossing_min_angle <= options.crossing_max_angle <= 180:
@@ -313,18 +358,26 @@ def main() -> None:
             parser.error("--mask-input 只能与 --identity-channel 同用")
         options.resolved_mask_input = "none"
     options.out.mkdir(parents=True, exist_ok=True)
+    if not options.init_weights and not options.resume and options.lr < 1e-4:
+        print("warning: 从零训练使用 lr<1e-4；历史从头 run（bc_bins16 等）使用 3e-4，"
+              "微调学习率只适合 --init-weights/--resume", flush=True)
     split = split_index(options.index, options.out)
     print("split", split["counts"], "bins", options.bins, "in_channels", in_channels,
           "mask_input", options.resolved_mask_input,
           "center", options.center,
           "identity_mask_mix", options.identity_mask_mix,
-          "backtrack_ratio", options.backtrack_ratio, flush=True)
+          "identity_dropout", options.identity_dropout,
+          "identity_corruption", identity_corruption,
+          "backtrack_ratio", options.backtrack_ratio,
+          "warmup_epochs", options.warmup_epochs, "resume", options.resume, flush=True)
     train_loader = _loader(Path(split["paths"]["train"]), options.batch, options.workers, True,
                            options.bins, options.perturb_history, options.corrections,
                            options.correction_ratio, options.focused_correction_ratio,
                            correction_resample=options.correction_resample,
                            identity_channel=options.identity_channel,
                            identity_mask_mix=options.identity_mask_mix,
+                           identity_dropout=options.identity_dropout,
+                           **identity_corruption,
                            crossing_hard=options.crossing_hard,
                            crossing_ratio=options.crossing_ratio,
                            crossing_repeat=options.crossing_repeat,
@@ -363,7 +416,41 @@ def main() -> None:
 
     device = options.device
     model = TracePolicy(classes=classes, in_channels=in_channels, center=options.center).to(device)
-    if options.init_weights:
+    start_epoch = 0
+    history: list[dict] = []
+    best = -1.0
+    stale = 0
+    resume_state = None
+    if options.resume:
+        checkpoint = torch.load(options.resume, map_location="cpu", weights_only=True)
+        validate_checkpoint_schema(checkpoint)
+        if options.mask_input is None and checkpoint.get("mask_input") is not None:
+            options.resolved_mask_input = checkpoint["mask_input"]
+        check_init_mask_input(checkpoint, options.resolved_mask_input, in_channels=in_channels)
+        if int(checkpoint.get("bins", ACTION_DIRS)) != options.bins:
+            parser.error("--resume 要求 --bins 与检查点一致；加宽桶数请用 --init-weights")
+        if int(checkpoint.get("center", 5)) != options.center:
+            parser.error("--resume 要求 --center 与检查点一致")
+        if float(checkpoint.get("identity_dropout", 0.0)) != options.identity_dropout:
+            parser.error("--resume 要求 --identity-dropout 与检查点一致")
+        if any(float(checkpoint.get(key, 0.0)) != value
+               for key, value in identity_corruption.items()):
+            parser.error("--resume 要求 --identity-gap 和 --identity-neighbor 与检查点一致")
+        if checkpoint.get("optimizer") is None or checkpoint.get("scheduler") is None:
+            parser.error("--resume 需要带 optimizer/scheduler 的 last.pt；"
+                         "旧检查点请用 --init-weights 续训")
+        model.load_state_dict(checkpoint["model"])
+        start_epoch = int(checkpoint["epoch"]) + 1
+        history_path = options.out / "history.json"
+        if history_path.is_file():
+            history = json.loads(history_path.read_text(encoding="utf-8"))
+        best = float(checkpoint.get("best", -1.0))
+        if best < 0 and history:
+            best = max(record["val"]["balanced_head"] for record in history)
+        stale = int(checkpoint.get("stale", 0))
+        resume_state = checkpoint
+        print(f"resume epoch {start_epoch} best {best:.4f} stale {stale}", flush=True)
+    elif options.init_weights:
         checkpoint = torch.load(options.init_weights, map_location="cpu", weights_only=True)
         validate_checkpoint_schema(checkpoint)
         if (options.mask_input is None and checkpoint.get("in_channels", 5) == in_channels
@@ -379,7 +466,19 @@ def main() -> None:
                                   options.center),
                 init_bins, options.bins))
     optimizer = torch.optim.AdamW(model.parameters(), lr=options.lr, weight_decay=1e-4)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=options.epochs)
+    scheduler = torch.optim.lr_scheduler.LambdaLR(
+        optimizer, lambda epoch: lr_factor(epoch, options.epochs, options.warmup_epochs))
+    if resume_state is not None:
+        optimizer.load_state_dict(resume_state["optimizer"])
+        scheduler.load_state_dict(resume_state["scheduler"])
+        # 旧日程的 lr 可能已退火到 0；续训按新的总轮数重算首轮 lr。
+        scheduler.last_epoch = start_epoch
+        if start_epoch < options.epochs:
+            for group in optimizer.param_groups:
+                group["lr"] = options.lr * lr_factor(
+                    start_epoch, options.epochs, options.warmup_epochs)
+    if start_epoch:
+        train_loader.sampler.epoch = start_epoch
     scaler = torch.amp.GradScaler("cuda", enabled=device.startswith("cuda"))
     counts = torch.zeros(classes)
     for line in train_loader.dataset.lines:
@@ -391,10 +490,8 @@ def main() -> None:
     weights = (1.0 / frequency.clamp_min(1e-6)).sqrt().clamp(max=4.0).to(device)
     print("class weights", [round(float(value), 2) for value in weights], flush=True)
 
-    best = -1.0
-    stale = 0
-    history = []
-    for epoch in range(options.epochs):
+    for epoch in range(start_epoch, options.epochs):
+        epoch_lr = optimizer.param_groups[0]["lr"]
         train_loader.dataset.set_epoch(epoch)
         model.train()
         started = time.time()
@@ -419,25 +516,25 @@ def main() -> None:
         train_scores = _summarize(accumulator, jump_index, terminate_index)
         val_scores = evaluate(model, val_loader, weights, device, jump_index, terminate_index)
         elapsed = time.time() - started
-        record = {"epoch": epoch, "seconds": round(elapsed, 1), "train": train_scores, "val": val_scores}
+        record = {"epoch": epoch, "lr": round(epoch_lr, 8),
+                  "identity_dropout": options.identity_dropout,
+                  **identity_corruption,
+                  "seconds": round(elapsed, 1), "train": train_scores, "val": val_scores}
         history.append(record)
         print(f"epoch {epoch:02d} {elapsed:.0f}s train loss {train_scores['loss']:.4f} "
               f"head {train_scores['balanced_head']:.3f} | val loss {val_scores['loss']:.4f} "
               f"head {val_scores['balanced_head']:.3f} all {val_scores['balanced']:.3f} "
               f"jump R {val_scores['jump_recall']:.3f} P {val_scores['jump_precision']:.3f} "
               f"term R {val_scores['terminate_recall']:.3f}", flush=True)
-        torch.save(make_policy_checkpoint(
-            model.state_dict(), bins=options.bins, in_channels=in_channels,
-            center=options.center, mask_input=options.resolved_mask_input,
-            epoch=epoch, seed=options.seed, val=val_scores, train=train_scores,
-        ), options.out / "last.pt")
         if options.save_every_epoch:
             epoch_path = options.out / f"epoch-{epoch:02d}.pt"
             temp_path = options.out / f".epoch-{epoch:02d}.pt.tmp"
             torch.save(make_policy_checkpoint(
                 model.state_dict(), bins=options.bins, in_channels=in_channels,
                 center=options.center, mask_input=options.resolved_mask_input,
-                epoch=epoch, seed=options.seed, lr=options.lr,
+                epoch=epoch, seed=options.seed, lr=epoch_lr,
+                identity_dropout=options.identity_dropout,
+                **identity_corruption,
                 val=val_scores, train=train_scores,
             ), temp_path)
             os.replace(temp_path, epoch_path)
@@ -448,10 +545,21 @@ def main() -> None:
             torch.save(make_policy_checkpoint(
                 model.state_dict(), bins=options.bins, in_channels=in_channels,
                 center=options.center, mask_input=options.resolved_mask_input,
-                epoch=epoch, val=val_scores,
+                epoch=epoch, val=val_scores, identity_dropout=options.identity_dropout,
+                **identity_corruption,
             ), options.out / "best.pt")
         else:
             stale += 1
+        torch.save(make_policy_checkpoint(
+            model.state_dict(), bins=options.bins, in_channels=in_channels,
+            center=options.center, mask_input=options.resolved_mask_input,
+            epoch=epoch, seed=options.seed, lr=options.lr,
+            identity_dropout=options.identity_dropout,
+            **identity_corruption,
+            warmup_epochs=options.warmup_epochs, val=val_scores, train=train_scores,
+            best=best, stale=stale,
+            optimizer=optimizer.state_dict(), scheduler=scheduler.state_dict(),
+        ), options.out / "last.pt")
         (options.out / "history.json").write_text(json.dumps(history, indent=2))
         if stale >= options.patience:
             print(f"early stop at epoch {epoch}（val balanced_head 连续 {stale} 轮无提升）", flush=True)

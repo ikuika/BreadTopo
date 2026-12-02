@@ -26,6 +26,7 @@ PYTHON_COMMANDS = {
     ("dataset", "centerlines"): ("jumper-vision/tools/export_centerlines.py",),
     ("train", "yolo"): ("jumper-vision/train/train_yolo.py",),
     ("train", "bc"): ("-m", "bc.train"),
+    ("train", "bc-dagger"): ("-m", "bc.dagger_loop"),
     ("train", "wire-foreground"): ("-m", "bc.foreground"),
     ("train", "bc-sequence"): ("-m", "bc.train_sequence"),
     ("train", "bc-rl"): ("-m", "bc.train_rl"),

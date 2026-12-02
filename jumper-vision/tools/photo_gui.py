@@ -58,24 +58,32 @@ for _path in (TOOLS, ROOT, ROOT / "board-map"):
 
 import photo_pipeline  # noqa: E402
 import public_models  # noqa: E402
-from photo_routes import bc_gui  # noqa: E402
 from photo_routes.i18n import PUBLIC_ZH_EN, ZH_EN  # noqa: E402
+from photo_routes.overlay_style import _hex_to_bgr, _overlay_style  # noqa: E402
 from photo_pipeline import (  # noqa: E402
     DEFAULT_SEG_IOU, DEVICE_CHOICES, available_devices, resolve_device, round_value,
 )
 from vision.endpoints import block_pitches  # noqa: E402
 
 _PHOTO_MODELS = None
+_BC_GUI = None
 
-DEFAULT_COLORS = {
-    "hole": "#00dc00",
-    "label": "#ffff00",
-    "endpoint": "#00c800",
-    "endpoint_unpaired": "#a0a0a0",
-    "exit": "#0080ff",
-    "entrance": "#ff0000",
-}
-DEFAULT_PALETTE = ["#00ff00", "#ffc800", "#ff00ff", "#00ffff", "#ff8000", "#00ff80"]
+
+def _bc_gui():
+    """Load BC-only UI helpers only when the package provides them."""
+    global _BC_GUI
+    if _BC_GUI is None:
+        from photo_routes import bc_gui
+        _BC_GUI = bc_gui
+    return _BC_GUI
+
+
+def _bc_fragment(name: str) -> str:
+    try:
+        return getattr(_bc_gui(), name, "")
+    except ImportError:
+        return ""
+
 _BASE_ROUTES = ("seg", "bc", "board")
 _ROUTE_PLUGINS = None
 _STATE = {"seg": [], "pose": [], "policy": [], "route_models": {}, "device": "cpu",
@@ -92,7 +100,6 @@ _PIPELINE_LOCK = threading.Lock()
 _RENDER_LOCK = threading.Lock()
 _RENDER_STATE: dict = {"token": None, "data": None}
 _HOLE_ID = re.compile(r"^([A-Z]+)(\d+)$")
-_HEX_COLOR = re.compile(r"^#[0-9a-fA-F]{6}$")
 
 
 def _route_plugins():
@@ -140,75 +147,11 @@ def _profile_prefs(prefs: dict) -> dict:
     if not _STATE["public_mode"]:
         return prefs
     if prefs.get("route") not in _STATE["routes"]:
-        prefs["route"] = "seg"
+        prefs["route"] = _STATE["routes"][0]
     # Keep only controls present in the base template; this also drops stale
     # preferences from any development-only route without importing its plugin.
     visible_keys = set(re.findall(r'\bid="([^"]+)"', INDEX_HTML)) | {"route"}
     return {key: value for key, value in prefs.items() if key in visible_keys}
-
-
-def _normalized_color(value, fallback: str) -> str:
-    text = str(value or "")
-    return text.lower() if _HEX_COLOR.match(text) else fallback
-
-
-def _hex_to_bgr(text: str):
-    return (int(text[5:7], 16), int(text[3:5], 16), int(text[1:3], 16))
-
-
-def _int_option(request: dict, key: str, default: int, low: int, high: int) -> int:
-    try:
-        value = int(round(float(request.get(key, default))))
-    except (TypeError, ValueError):
-        value = default
-    return min(max(value, low), high)
-
-
-def _trace_style(request: dict, colors: dict) -> dict:
-    """追踪线的粗细、配色与线型；只影响叠加图，不改变配对结果。"""
-    mode = str(request.get("trace_color_mode") or "palette")
-    return {
-        "thickness": _int_option(request, "trace_thickness", 3, 1, 10),
-        "dash": bool(request.get("trace_dash", False)),
-        "reverse": bool(request.get("trace_reverse", True)),
-        "reverse_dash": bool(request.get("trace_reverse_dash", True)),
-        "failed_dash": bool(request.get("failed_dash", True)),
-        "halo": bool(request.get("trace_halo", True)),
-        "dash_on": _int_option(request, "trace_dash_on", 6, 1, 40),
-        "dash_off": _int_option(request, "trace_dash_off", 4, 1, 40),
-        "single": None if mode != "single" else _normalized_color(
-            request.get("trace_color"), "#00ff00"),
-        "failed_color": _normalized_color(request.get("failed_color"), "#a0a0a0"),
-    }
-
-
-def _overlay_style(request: dict) -> dict:
-    """校验前端配色；非法值回退默认，保证渲染与 JSON 记录一致。"""
-    raw = request.get("colors")
-    raw = raw if isinstance(raw, dict) else {}
-    colors = {
-        key: _normalized_color(raw.get(key), default)
-        for key, default in DEFAULT_COLORS.items()
-    }
-    palette = request.get("palette")
-    palette = palette if isinstance(palette, list) else []
-    palette = [
-        _normalized_color(value, DEFAULT_PALETTE[index % len(DEFAULT_PALETTE)])
-        for index, value in enumerate(palette[:8])
-    ]
-    if not palette:
-        palette = list(DEFAULT_PALETTE)
-    try:
-        marker = float(request.get("marker_scale", 1.0))
-    except (TypeError, ValueError):
-        marker = 1.0
-    return {
-        "colors": colors,
-        "palette": palette,
-        "marker_scale": min(max(marker, 0.3), 3.0),
-        "show_stats": bool(request.get("show_stats", True)),
-        "trace": _trace_style(request, colors),
-    }
 
 
 def _validate_models(route: str, request: dict, allowed: dict, *, routes=None,
@@ -227,7 +170,7 @@ def _validate_models(route: str, request: dict, allowed: dict, *, routes=None,
     if request.get("pose_model") not in allowed["pose"]:
         raise ValueError("端点模型不在可选列表内")
     if route == "bc":
-        bc_gui.validate_models(request, allowed, require_identity=require_bc_identity)
+        _bc_gui().validate_models(request, allowed, require_identity=require_bc_identity)
 
 
 def _default_prefs_path() -> Path:
@@ -385,8 +328,12 @@ def _should_label(hole_id: str) -> bool:
 
 
 # Preserve helper imports used by existing callers.
-_draw_arrowhead = bc_gui._draw_arrowhead
-_draw_polyline = bc_gui._draw_polyline
+def _draw_arrowhead(*args, **kwargs):
+    return _bc_gui()._draw_arrowhead(*args, **kwargs)
+
+
+def _draw_polyline(*args, **kwargs):
+    return _bc_gui()._draw_polyline(*args, **kwargs)
 
 
 def _render_overlay(image, board, masks, endpoints, pairs, show: dict,
@@ -474,7 +421,7 @@ def _render_overlay(image, board, masks, endpoints, pairs, show: dict,
             trace = traces[order - 1] if traces and order - 1 < len(traces) else None
             points = trace["path"] if trace else []
             if route == "bc" and len(points) >= 2:
-                label_x, label_y = bc_gui.draw_selected(
+                label_x, label_y = _bc_gui().draw_selected(
                     canvas, trace, color, trace_style, line_scale,
                 )
             else:
@@ -496,8 +443,8 @@ def _render_overlay(image, board, masks, endpoints, pairs, show: dict,
             route_plugin.draw_overlay(canvas, resistors, show, colors, palette, scale)
 
     if route == "bc" and failed:
-        bc_gui.draw_failed(canvas, failed, visible_failed, trace_style,
-                           scale, line_scale, _hex_to_bgr)
+        _bc_gui().draw_failed(canvas, failed, visible_failed, trace_style,
+                              scale, line_scale, _hex_to_bgr)
 
     method = board["auto"].get("method") if board else "none"
     if route == "board":
@@ -2452,10 +2399,10 @@ loadPrefs().then(loadModels);
 """
 
 INDEX_HTML = (
-    INDEX_HTML.replace("<!-- BC_MODEL_FIELDS -->", bc_gui.MODEL_FIELDS)
-    .replace("<!-- BC_CONTROLLER_PANEL -->", bc_gui.CONTROLLER_PANEL)
-    .replace("<!-- BC_TRACE_PANEL -->", bc_gui.TRACE_PANEL)
-    .replace("<!-- BC_CONTROLLER_SCRIPT -->", bc_gui.CONTROLLER_SCRIPT)
+    INDEX_HTML.replace("<!-- BC_MODEL_FIELDS -->", _bc_fragment("MODEL_FIELDS"))
+    .replace("<!-- BC_CONTROLLER_PANEL -->", _bc_fragment("CONTROLLER_PANEL"))
+    .replace("<!-- BC_TRACE_PANEL -->", _bc_fragment("TRACE_PANEL"))
+    .replace("<!-- BC_CONTROLLER_SCRIPT -->", _bc_fragment("CONTROLLER_SCRIPT"))
 )
 
 
@@ -2518,7 +2465,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/api/render":
                 self._json(200, _render_cached(request))
                 return
-            route = request.get("route", "seg")
+            route = request.get("route", _STATE["routes"][0])
             if route not in _STATE["routes"]:
                 raise ValueError("未知识别路线")
             allowed = _allowed_model_paths()
@@ -2540,8 +2487,8 @@ class Handler(BaseHTTPRequestHandler):
 
 def _build_parser(route_plugins, *, public_mode: bool = False):
     description = (
-        "BreadTopo photo recognition GUI. Public mode loads the fixed public "
-        "model catalog for jumper segmentation, endpoint pose, and BC tracing."
+        "BreadTopo photo recognition GUI. Public mode loads the fixed model "
+        "slice declared by the public model catalog."
         if public_mode else __doc__
     )
     parser = argparse.ArgumentParser(description=description)
@@ -2594,24 +2541,27 @@ def main(argv=None) -> int:
         return 2
 
     _STATE["public_mode"] = options.public_models
-    _STATE["routes"] = _BASE_ROUTES if options.public_models else _routes_for(route_plugins)
     _STATE["route_models"] = {}
     if options.public_models:
         try:
             catalog_path = Path(options.public_model_catalog).expanduser()
-            _STATE["seg"] = public_models.public_model_entries(
-                "seg", options.seg, catalog_path=catalog_path,
-            )
-            _STATE["pose"] = public_models.public_model_entries(
-                "pose", options.pose, catalog_path=catalog_path,
-            )
-            _STATE["policy"] = public_models.public_model_entries(
-                "policy", options.policy, catalog_path=catalog_path,
-            )
+            roles = public_models.public_roles(catalog_path)
+            _STATE["routes"] = public_models.public_routes(catalog_path)
+            for role in ("seg", "pose", "policy"):
+                local_paths = getattr(options, role)
+                if role not in roles:
+                    if local_paths:
+                        raise ValueError(f"公开源码切片不包含 {role} 模型，不能指定 --{role}")
+                    _STATE[role] = []
+                    continue
+                _STATE[role] = public_models.public_model_entries(
+                    role, local_paths, catalog_path=catalog_path,
+                )
         except (OSError, ValueError) as exc:
             print(f"公开模型不可用：{exc}", file=sys.stderr)
             return 2
     else:
+        _STATE["routes"] = _routes_for(route_plugins)
         model_entries = _internal_photo_models().model_entries
         _STATE["seg"] = model_entries("seg", options.seg)
         _STATE["pose"] = model_entries("pose", options.pose)
@@ -2627,13 +2577,14 @@ def main(argv=None) -> int:
     _STATE["device"] = resolve_device(options.device)
     _STATE["auto_device"] = resolve_device("auto")
     _STATE["devices"] = available_devices()
-    if not _STATE["pose"]:
+    routes = set(_STATE["routes"])
+    if {"seg", "bc"}.intersection(routes) and not _STATE["pose"]:
         print("未找到端点权重：seg/bc 路线不可用，board 路线仍可使用；"
               "可用 --pose 追加权重。", file=sys.stderr)
-    elif not _STATE["seg"]:
-        print("未找到分割权重：seg 路线不可用（bc 路线只需要端点+策略）；"
-              "可用 --seg 追加权重。", file=sys.stderr)
-    elif not _STATE["policy"]:
+    elif "seg" in routes and not _STATE["seg"]:
+        print("未找到分割权重：seg 路线不可用；可用 --seg 追加权重。",
+              file=sys.stderr)
+    elif "bc" in routes and not _STATE["policy"]:
         print("未找到 BC 策略权重：bc 路线不可用；可用 --policy 追加权重。",
               file=sys.stderr)
     for plugin in route_plugins:

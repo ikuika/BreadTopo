@@ -82,6 +82,24 @@ def validate_checkpoint_schema(checkpoint: dict) -> None:
         raise ValueError("BC checkpoint 的 mask_input 与输入通道数不匹配")
 
 
+def validate_bc_mask_input(channels: int, supplied: str, expected: str | None = None,
+                           *, allow_mismatch: bool = False) -> dict | None:
+    """Validate tensor shape and mask semantics independently.
+
+    Shared by the photo BC route and the registry validator so the inference
+    runtime does not import the ``mvctl`` command package. ``unknown`` marks a
+    legacy six-channel checkpoint without semantics and is not a valid contract.
+    """
+    for mask in (supplied, expected):
+        if mask is not None and (mask == "unknown" or MASK_INPUT_CHANNELS.get(mask) != channels):
+            raise ValueError(f"BC checkpoint 有 {channels} 个输入通道，与掩膜契约 {mask} 不兼容")
+    if expected is not None and supplied != expected:
+        if not allow_mismatch:
+            raise ValueError(f"BC 策略要求 {expected}，当前提供 {supplied}")
+        return {"expected": expected, "supplied": supplied}
+    return None
+
+
 def check_init_mask_input(checkpoint: dict, mask_input: str, *,
                           in_channels: int | None = None) -> None:
     """Refuse to inherit weights while relabeling their mask contract.

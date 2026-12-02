@@ -73,12 +73,12 @@ Board detects holes. Seg uses endpoint detections and instance masks to pair wir
 
 The following evaluations use the same frozen test split of 94 synthetic images, ground-truth board-hole locations and predicted endpoints. BC additionally uses predicted instance masks. The two routes use different inference settings, including image size, so the results should be read with their individual protocols. They do not measure end-to-end performance on real photographs.
 
-| Route | Strict hole-pair F1 | Images with an exact pair set | Evaluation ID |
-| --- | ---: | ---: | --- |
-| Segmentation pairing | 0.7164 | 51/94 (54.26%) | `seg-pairs-83236eb4c2852991` |
-| BC tracing | 0.7771 | 47/94 (50.00%) | `bc-pairs-8071319897679f94` |
+| Route | Strict hole-pair F1 | Images with an exact pair set |
+| --- | ---: | ---: |
+| Segmentation pairing | 0.7164 | 51/94 (54.26%) |
+| BC tracing 1.1 | 0.7524 | 47/94 (50.00%) |
 
-Metric version: `strict-hole-pairs-v2`. A predicted pair is correct only when both hole IDs match a ground-truth pair; exact image results require the complete predicted pair set to equal the ground truth. See the model cards below for evaluation details.
+A predicted pair is correct only when both hole IDs match a ground-truth pair; exact image results require the complete predicted pair set to equal the ground truth. BC 1.1 was trained from random initialization. Against the previous release (F1 0.7771), its paired F1 difference over the same 94 test images was −2.47 percentage points, with a 95% interval of −5.42 to +0.45 points. This interval describes image sampling uncertainty, not variation across training seeds. See the model card for evaluation details.
 
 ## Models and datasets
 
@@ -88,7 +88,7 @@ Metric version: `strict-hole-pairs-v2`. A predicted pair is correct only when bo
 | --- | --- | --- |
 | [jumper-instance-segmentation](https://huggingface.co/BreadTopo/jumper-instance-segmentation) | Jumper instance segmentation | AGPL-3.0 |
 | [jumper-endpoint-pose](https://huggingface.co/BreadTopo/jumper-endpoint-pose) | Endpoint keypoint detection | AGPL-3.0 |
-| [jumper-trace-policy](https://huggingface.co/BreadTopo/jumper-trace-policy) | Behavior-cloning tracing | AGPL-3.0 |
+| [jumper-trace-policy (1.1)](https://huggingface.co/BreadTopo/jumper-trace-policy) | Behavior-cloning tracing | AGPL-3.0 |
 
 ### Datasets
 
