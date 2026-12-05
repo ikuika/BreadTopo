@@ -10,75 +10,88 @@ English | <a href="README.zh-CN.md">简体中文</a>
 
 BreadTopo reconstructs jumper-wire connections on a breadboard from photographs. It combines geometric board mapping, endpoint detection, instance segmentation and behavior cloning to identify the holes connected by each jumper.
 
-Its browser interface lets you inspect detected holes, paired endpoints and tracing paths, and download results as diagnostic JSON.
+The local browser interface overlays detected holes, endpoints and wire traces on the photo, and exports paired and unpaired endpoints as diagnostic JSON.
 
 ## Examples
 
-**Behavior cloning (BC) tracing:** paths and endpoint pairs on a breadboard photo.
+**Policy-based tracing** shows the path and endpoint pair for each tracked jumper.
 
-<img src="assets/readme/bc-tracing.png" alt="BC tracing paths and endpoint pairs on a breadboard photo" width="100%">
+<img src="assets/readme/bc-tracing.png" alt="Jumper paths and endpoint pairs overlaid on a breadboard photo" width="100%">
 
-**Segmentation pairing:** jumper endpoints paired using instance masks.
+**Segmentation-based pairing** shows the endpoint pairs inferred from wire masks.
 
-<img src="assets/readme/seg-pairing.png" alt="Jumper endpoint pairing with instance segmentation on a breadboard photo" width="100%">
+<img src="assets/readme/seg-pairing.png" alt="Jumper pairs inferred using instance masks on a breadboard photo" width="100%">
 
 ## Features
 
-- **Geometric board mapping:** detect breadboard holes and assign hole IDs.
-- **Endpoint detection:** locate jumper endpoints with a keypoint model.
-- **Segmentation-based pairing (Seg):** pair endpoints using instance masks.
-- **Behavior-cloning tracing (BC):** trace jumpers using a learned policy and instance masks.
-- **Local GUI:** inspect overlays, tracing paths and hole pairs, and export diagnostics.
-- **Synthetic data and training:** generate annotated scenes with Blender and train models.
+- **Geometric board mapping** finds breadboard holes and determines their IDs.
+- **Endpoint detection** locates jumper terminals and wire exits.
+- **Segmentation-based pairing** assigns detected endpoints to individual wire masks.
+- **Policy-based tracing** follows jumpers using a learned policy and wire masks.
+- **Local GUI** displays results and exports diagnostic JSON.
+- **Synthetic data and training** tools generate labeled Blender scenes and train models.
 
 ## Quick start
 
-From a shell with Python 3.12 installed:
+Use Python 3.12. Clone the repository with `git clone https://github.com/ikuika/BreadTopo.git` or extract the inference source bundle for your model release, then run these commands from its root:
 
 ```bash
-git clone https://github.com/ikuika/BreadTopo.git
-cd BreadTopo
 python3.12 -m venv .venv
 .venv/bin/python -m pip install -r configs/requirements-public-inference.txt
 .venv/bin/python jumper-vision/tools/photo_gui.py --public-models --device cpu
 ```
 
-Open <http://127.0.0.1:7860>, upload a photo and choose a recognition route. The interface defaults to English; use the header selector to switch to Chinese.
+Open <http://127.0.0.1:7860>, upload a photo, choose a recognition route and run it. The interface defaults to English and can be switched to Chinese in the header. You can select another available device in the GUI or pass `--device auto` at launch.
 
-The GUI offers Auto, GPU and CPU. Auto and GPU prefer CUDA and fall back to Intel XPU when CUDA is unavailable. The command-line option also accepts `--device cuda:0` or `--device xpu` to select a backend.
+| Route | What it returns |
+| --- | --- |
+| `board` | Hole locations and IDs for checking board alignment and numbering |
+| `seg` | Jumper pairs based on detected endpoints and wire instance masks |
+| `bc` | Jumper pairs inferred by a tracing policy, with the traced paths available for inspection |
+
+Available routes and the model versions they use come from the catalog included with the source bundle.
 
 ## How it works
 
 ```mermaid
 flowchart LR
-    Image[Breadboard photo] --> Board[Board-hole detection]
-    Image --> Pose[Endpoint pose model]
-    Image --> Seg[Instance segmentation model]
-    Image --> Trace[BC: policy tracing]
-    Board --> Result[Hole IDs and results]
-    Board --> Pair[Seg: mask-based pairing]
-    Board --> Trace[BC: policy tracing]
-    Pose --> Pair[Seg: mask-based pairing]
-    Seg --> Pair
-    Pose --> Trace[BC: policy tracing]
-    Seg --> Trace
-    Pair --> Result
-    Trace --> Result
-    Result --> GUI[GUI overlays and diagnostic JSON]
+    Image["Breadboard photo"] --> Board["Board mapping"]
+    Image --> Endpoints["Endpoint detector"]
+    Image --> Masks["Wire instance segmentation"]
+    Board --> Anchors["Hole IDs and wire exits"]
+    Endpoints --> Anchors
+    Anchors --> Seg["Mask-based pairing"]
+    Masks --> Seg
+    Anchors --> Trace["Policy-based tracing"]
+    Masks --> Trace
+    Image --> Trace
+    Seg --> Pairs["Paired endpoints and hole IDs"]
+    Trace --> Pairs
+    Board --> Output["Photo overlays and diagnostic JSON"]
+    Pairs --> Output
 ```
 
-Board detects holes. Seg uses endpoint detections and instance masks to pair wires. BC uses the image, endpoint detections and instance masks to trace wires; the board map also supplies hole spacing for trace scaling and hole IDs for the results. The diagram summarizes data flow rather than every processing step.
+### Map the board and locate the wire endpoints
+
+Board mapping fits the pattern of holes to the supported breadboard layout. This gives the pipeline hole positions and IDs and estimates the hole spacing used to normalize the tracing scale. Endpoint detection localizes the terminal of each visible wire. The pipeline treats the terminal's board contact as evidence for the hole ID and the point where the wire leaves that terminal as the start of the trace. Keeping those positions distinct helps with wires that bend away immediately after leaving the board.
+
+### Pair by segmentation
+
+The segmentation model predicts a separate mask for each visible jumper wire. The `seg` route assigns nearby endpoints to these masks using position and local alignment. It then uses mask support between endpoints to select pairs. A split or merged mask can leave an endpoint unmatched or pair it with the wrong wire.
+
+### Trace a wire with Jumper Trace Policy 2.0
+
+1. **Choose an initial direction.** From a detected wire exit, the controller tries short traces with several starting headings. It keeps the strongest candidates for continued tracing.
+2. **Build the model input at each step.** The controller centers a 128 × 128 crop on the current position and rotates it to align with the heading. The model receives six channels: RGB, the path already traced, a heatmap of other candidate wire endpoints and the target wire's instance mask. At a crossing, the instance mask helps distinguish the target wire from neighboring wires.
+3. **Predict the next position or jump.** A shared convolutional encoder feeds three outputs: relative-action scores, a jump-distance estimate and four predicted path points in crop coordinates. The four training targets are spaced along the wire at nominal 8-pixel intervals. On an ordinary advance, the controller takes the third predicted point, converts it back to the tracing image, updates the heading and crops again. When the action scores select a jump, the jump-distance estimate determines how far the controller moves along its current heading.
+4. **Check whether the trace has arrived.** After each move, the controller looks for a nearby detected wire exit and checks mask support where applicable. If a trace goes outside the image or reaches its step limit without a match, the endpoint can remain unpaired.
+5. **Combine both directions.** The controller first selects pairs whose traces reach each other, then applies its recovery steps. For endpoints that remain free, it can retry a one-way match in reverse using the forward trace's wire mask. The retry must reach the original endpoint and follow a similar path. For points on each path, the controller finds the distances to the nearest points on the other path. It checks the 90th percentile in each direction against a 12-pixel tolerance in the tracing image. A successful retry adds a new pair while preserving existing pairs.
+
+The GUI places points and traces back in the original photo coordinates. A trace can reach the correct wire end even when its hole ID is wrong. Use the hole overlay to check numbering and the trace overlay to check which wire the policy followed.
 
 ## Benchmark
 
-The following evaluations use the same frozen test split of 94 synthetic images, ground-truth board-hole locations and predicted endpoints. BC additionally uses predicted instance masks. The two routes use different inference settings, including image size, so the results should be read with their individual protocols. They do not measure end-to-end performance on real photographs.
-
-| Route | Strict hole-pair F1 | Images with an exact pair set |
-| --- | ---: | ---: |
-| Segmentation pairing | 0.7164 | 51/94 (54.26%) |
-| BC tracing 1.1 | 0.7524 | 47/94 (50.00%) |
-
-A predicted pair is correct only when both hole IDs match a ground-truth pair; exact image results require the complete predicted pair set to equal the ground truth. BC 1.1 was trained from random initialization. Against the previous release (F1 0.7771), its paired F1 difference over the same 94 test images was −2.47 percentage points, with a 95% interval of −5.42 to +0.45 points. This interval describes image sampling uncertainty, not variation across training seeds. See the model card for evaluation details.
+The 2.0 model card reports matched comparisons on synthetic and real-photo validation sets. The synthetic evaluation uses ground-truth hole locations, so it measures pairing given correct board geometry. The real-photo evaluations include automatic hole numbering and show mixed results. The two photo confidence intervals include zero. The 1.1 model card separately reports results on a frozen synthetic test set. [2.0 validation results](https://huggingface.co/BreadTopo/jumper-trace-policy/tree/2.0) · [1.1 test results](https://huggingface.co/BreadTopo/jumper-trace-policy/tree/a310a7eff5e311c18b4d5354aba1133d6543b887)
 
 ## Models and datasets
 
@@ -86,9 +99,10 @@ A predicted pair is correct only when both hole IDs match a ground-truth pair; e
 
 | Model | Task | License |
 | --- | --- | --- |
-| [jumper-instance-segmentation](https://huggingface.co/BreadTopo/jumper-instance-segmentation) | Jumper instance segmentation | AGPL-3.0 |
-| [jumper-endpoint-pose](https://huggingface.co/BreadTopo/jumper-endpoint-pose) | Endpoint keypoint detection | AGPL-3.0 |
-| [jumper-trace-policy (1.1)](https://huggingface.co/BreadTopo/jumper-trace-policy) | Behavior-cloning tracing | AGPL-3.0 |
+| [Jumper instance segmentation](https://huggingface.co/BreadTopo/jumper-instance-segmentation) | Predict one mask per visible jumper | AGPL-3.0 |
+| [Jumper endpoint detector](https://huggingface.co/BreadTopo/jumper-endpoint-pose) | Locate the wire's terminal and exit | AGPL-3.0 |
+| [Jumper Trace Policy 1.1](https://huggingface.co/BreadTopo/jumper-trace-policy/tree/a310a7eff5e311c18b4d5354aba1133d6543b887) | Traces the wire by predicting one movement action at a time | AGPL-3.0 |
+| [Jumper Trace Policy 2.0](https://huggingface.co/BreadTopo/jumper-trace-policy/tree/2.0) | Predicts four points ahead and retries unmatched endpoints by tracing in reverse | AGPL-3.0 |
 
 ### Datasets
 
@@ -99,24 +113,15 @@ A predicted pair is correct only when both hole IDs match a ground-truth pair; e
 
 ### Using model weights
 
-The GUI downloads model weights from Hugging Face using the commit and SHA-256 pinned in `configs/public-model-catalog.json`. To use local files, provide:
-
-```text
---seg /path/to/seg/model.pt --pose /path/to/pose/model.pt --policy /path/to/bc/model.pt
-```
-
-Local files must match the catalog SHA-256 values to keep the selected release reproducible. The public GUI uses the published model set; use the training tools and your own inference integration to work with newly trained weights.
+The GUI downloads the weights pinned by commit and SHA-256 in `configs/public-model-catalog.json`. To supply local weights, pass `--seg`, `--pose` or `--policy` for the corresponding role. Local weights must match the catalog checksum. For the `bc` route, use model 1.1 with BreadTopo source `v0.1.0`, or model 2.0 with source `v0.2.0`. The matching source bundle supplies the controller and catalog for that model.
 
 ## Training and data generation
 
-BreadTopo includes tools for Blender-based synthetic scene generation, dataset preparation and model training. See the [training guide](https://github.com/ikuika/BreadTopo/blob/main/TRAINING.md) (Chinese).
+BreadTopo includes tools for Blender-based scene generation, dataset preparation and model training. See the [training guide](https://github.com/ikuika/BreadTopo/blob/main/TRAINING.md) (Chinese).
 
 ## Limitations
 
-- **Coverage:** the public version focuses on breadboard holes and jumper wires; it does not recognize other components such as resistors, capacitors or integrated circuits.
-- **Real photos:** the models were trained on synthetic data. Results may vary with board type, lighting and camera angle.
-- **Wire layout:** occlusions, dense wiring and crossings can lead to missed or incorrect pairs.
-- **Verification:** inspect hole IDs and wire pairs before using results for circuit analysis.
+The public photo workflow covers breadboard holes and jumper wires. Occlusion, nearby wires of similar colors, dense crossings and board orientation errors can cause missed wires or incorrect hole IDs. Inspect unpaired endpoints, trace overlays and hole numbering before using the results for circuit analysis.
 
 ## License
 

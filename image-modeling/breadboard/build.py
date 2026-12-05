@@ -6,6 +6,7 @@ from . import geometry, geometry_v0, materials
 
 # 孔口以下保留白塑料的孔壁高度；再往下才是深色内腔。
 HOLE_RIM_MM = 0.2
+BOARD_FINISHES = ("standard", "photo", "photo-detail", "photo-funnel")
 
 
 def _slot_boxes(spec, rail_recess=True, base=0.0):
@@ -49,7 +50,7 @@ def _slot_boxes(spec, rail_recess=True, base=0.0):
     return boxes
 
 
-def build_board(spec, top_texture, name="board", rail_recess=True, model="v1"):
+def build_board(spec, top_texture, name="board", rail_recess=True, model="v1", *, finish="standard"):
     """建一块板。top_texture 是印刷顶面贴图路径；model 选 v0/v1/v2。
 
     v0 保持旧版：沉孔 + 统一孔口高度 + 板底贴桌。
@@ -58,8 +59,10 @@ def build_board(spec, top_texture, name="board", rail_recess=True, model="v1"):
     """
     if model not in ("v0", "v1", "v2"):
         raise ValueError(f"未知板型 {model!r}，只支持 v0 / v1 / v2")
+    if finish not in BOARD_FINISHES or (finish != "standard" and model != "v2"):
+        raise ValueError(f"板面饰面 {finish!r} 不适用于 {model}")
     if model == "v2":
-        return _build_molded(spec, top_texture, name, rail_recess)
+        return _build_molded(spec, top_texture, name, rail_recess, finish)
     legacy = model == "v0"
     geo = geometry_v0 if legacy else geometry
     base = 0.0 if legacy else spec.base_offset
@@ -135,11 +138,16 @@ def build_board(spec, top_texture, name="board", rail_recess=True, model="v1"):
     return body
 
 
-def _build_molded(spec, top_texture, name, rail_recess):
+def _build_molded(spec, top_texture, name, rail_recess, finish):
     """单个板对象保留三段实际壳体、底板及接缝，供渲染和遮挡射线共用。"""
     length, width, radius = (v / 1000.0 for v in (spec.length, spec.width, spec.corner_radius))
     base = spec.base_offset / 1000.0
     top = (spec.base_offset + spec.thickness) / 1000.0
+    funnel = finish == "photo-funnel"
+    mouth_mm, throat_mm, entry_mm = (
+        spec.funnel_entry_mm() if funnel else (spec.hole_mouth, spec.hole_bore, spec.hole_countersink)
+    )
+    floor_z = (spec.base_offset + spec.hole_floor) / 1000.0
     rows = spec.terminal_rows()
     first, last = spec.profile.terminal_rows[0], spec.profile.terminal_rows[-1]
     # 端子条宽约 35.5 mm，三条壳体之间留出装配缝。
@@ -159,11 +167,18 @@ def _build_molded(spec, top_texture, name, rail_recess):
         for part, rail_ids in (("upper", ("TP", "TI")), ("lower", ("BP", "BI"))):
             ys = [(spec.center_y - rails[rail_id]) / 1000.0 for rail_id in rail_ids]
             bands[part] = (min(ys) - margin, max(ys) + margin)
-    plastic = materials.molded_abs()
-    printed = materials.molded_abs(top_texture)
-    deep, _, _ = materials._principled("socket-floor", (0.061, 0.064, 0.063), 0.76)
-    socket, _, _ = materials._principled("socket-interior", (0.24, 0.254, 0.250), 0.63)
+    plastic = materials.molded_abs(finish=finish)
+    printed = materials.molded_abs(top_texture, finish=finish)
+    if finish != "standard":
+        floor_color, wall_color = (0.078, 0.082, 0.080), (0.28, 0.29, 0.27)
+    else:
+        floor_color, wall_color = (0.061, 0.064, 0.063), (0.24, 0.254, 0.250)
+    deep, _, _ = materials._principled("socket-floor", floor_color, 0.76)
+    socket, _, _ = materials._principled("socket-interior", wall_color, 0.63)
     slots = (plastic, printed, deep, socket)
+    if funnel:
+        bevel, _, _ = materials._principled("socket funnel molded ABS", (0.51, 0.53, 0.51), 0.57)
+        slots += (bevel,)
     join_radius = min(radius, 0.00046)
     corners = {
         "terminal": (join_radius,) * 4,
@@ -202,11 +217,10 @@ def _build_molded(spec, top_texture, name, rail_recess):
         if part == "lower":
             _add_molded_tabs(obj, plastic, length, width, base, top)
         if mouths[part]:
-            cutter = geometry.hole_cutter(
-                name + "-sockets", mouths[part], spec.hole_mouth / 1000.0, spec.hole_bore / 1000.0,
-                (spec.base_offset + spec.hole_floor) / 1000.0,
-                countersink=spec.hole_countersink / 1000.0,
-            )
+            args = (name + "-sockets", mouths[part], mouth_mm / 1000.0,
+                    spec.hole_bore / 1000.0, floor_z, entry_mm / 1000.0)
+            cutter = (geometry.funnel_hole_cutter(*args, throat=throat_mm / 1000.0)
+                      if funnel else geometry.hole_cutter(*args))
             for material in slots:
                 cutter.data.materials.append(material)
             for face in cutter.data.polygons:
@@ -214,6 +228,8 @@ def _build_molded(spec, top_texture, name, rail_recess):
                     face.material_index = 2
                 elif abs(face.normal.z) < 1e-5:
                     face.material_index = 3
+                elif funnel and face.normal.z < 0:
+                    face.material_index = 4
             geometry.apply_boolean(obj, cutter, material_mode="INDEX")
         pieces.append(obj)
 
@@ -222,6 +238,15 @@ def _build_molded(spec, top_texture, name, rail_recess):
     for rail in rails:
         _join(body, rail)
     _add_molded_backing(body, length, width, radius, base)
+    if finish in ("photo-detail", "photo-funnel"):
+        contact_recess_mm = entry_mm + 0.12 if funnel else entry_mm
+        contacts = geometry.socket_contacts(
+            name + "-spring-contacts",
+            ((x, y, z, part != "terminal") for part, holes in mouths.items() for x, y, z in holes),
+            spec.hole_bore / 1000.0, contact_recess_mm / 1000.0, floor_z,
+        )
+        contacts.data.materials.append(materials.socket_contact_metal())
+        _join(body, contacts)
     _uv_top(body, spec)
     return body
 

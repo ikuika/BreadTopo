@@ -14,6 +14,7 @@ from .execution import launch
 ROOT = Path(__file__).resolve().parents[1]
 
 PYTHON_COMMANDS = {
+    ("workbench",): ("shigou-workbench/launch.py",),
     ("board-map",): ("-m", "boardmap"),
     ("netlist", "from-vision"): ("-m", "circuit2net.vision"),
     ("netlist",): ("-m", "circuit2net"),
@@ -26,6 +27,7 @@ PYTHON_COMMANDS = {
     ("dataset", "centerlines"): ("jumper-vision/tools/export_centerlines.py",),
     ("train", "yolo"): ("jumper-vision/train/train_yolo.py",),
     ("train", "bc"): ("-m", "bc.train"),
+    ("train", "bc-stage2"): ("-m", "bc.train_stage2"),
     ("train", "bc-dagger"): ("-m", "bc.dagger_loop"),
     ("train", "wire-foreground"): ("-m", "bc.foreground"),
     ("train", "bc-sequence"): ("-m", "bc.train_sequence"),
@@ -37,7 +39,9 @@ PYTHON_COMMANDS = {
     ("eval", "mbest-pairs"): ("jumper-vision/tools/eval_mbest_pairs.py",),
     ("eval", "audit-pairing"): ("jumper-vision/tools/audit_pairing.py",),
     ("eval", "bc"): ("-m", "bc.pair_audit"),
+    ("eval", "bc-merge"): ("-m", "bc.eval_merge"),
     ("eval", "bc-infer"): ("-m", "bc.infer"),
+    ("eval", "bc-future-path"): ("-m", "bc.eval_future_path"),
     ("eval", "llm-pairs"): ("jumper-vision/tools/eval_llm_pairs.py",),
     ("annotate", "photo"): ("jumper-vision/tools/annotate_photo.py",),
 }
@@ -122,7 +126,22 @@ def _parser() -> argparse.ArgumentParser:
     compare.add_argument("left")
     compare.add_argument("right")
     compare.add_argument("--metric", default="pair_f1")
-    subparsers.add_parser("validate", help="校验登记字段、别名与规范 split 摘要")
+    validate = subparsers.add_parser("validate", help="校验登记字段、别名与规范 split 摘要")
+    validate.add_argument("--base", help="Git 基准版本，用于严格校验新增或实质修改的 run/eval 并阻止新增登记警告")
+    from .handoff import PURPOSES, RECORD_GROUPS
+    handoff = subparsers.add_parser("handoff", help="按登记预览或拉取团队交接文件")
+    handoff.add_argument("kind", choices=("run", "eval"))
+    handoff.add_argument("record_id")
+    handoff.add_argument("purpose", choices=PURPOSES)
+    handoff.add_argument("--pull", action="store_true", help="下载缺少的文件，校验哈希后落位")
+    handoff.add_argument("--hf", default="hf", help="指定 Hugging Face CLI 可执行文件")
+    archive = subparsers.add_parser("archive", help="预览指定产物的 Bucket 归档或回读核验")
+    archive.add_argument("kind", choices=RECORD_GROUPS)
+    archive.add_argument("record_id")
+    archive.add_argument("--bucket", required=True, help="hf://buckets/<owner>/<bucket>")
+    archive.add_argument("--path", action="append", required=True, help="已登记的相对文件路径，可重复传入")
+    archive.add_argument("--read-back", action="store_true", help="回读目标文件并核验哈希")
+    archive.add_argument("--hf", default="hf", help="指定 Hugging Face CLI 可执行文件")
     dataset = subparsers.add_parser("dataset", help="检查冻结清单或构建派生数据")
     dataset_actions = dataset.add_subparsers(dest="dataset_action", required=True)
     verify = dataset_actions.add_parser("verify", help="核对清单及可选文件哈希")
@@ -161,7 +180,15 @@ def main(argv: list[str] | None = None) -> int:
         elif args.action == "compare":
             result = registry.compare(ROOT, args.left, args.right, args.metric)
         elif args.action == "validate":
-            result = registry.validate(ROOT)
+            result = registry.validate(ROOT, base=args.base)
+        elif args.action == "handoff":
+            from .handoff import restore_handoff
+            result = restore_handoff(ROOT, registry.load_registry(ROOT), args.kind,
+                                     args.record_id, args.purpose, pull=args.pull, hf=args.hf)
+        elif args.action == "archive":
+            from .handoff import archive_plan
+            result = archive_plan(ROOT, registry.load_registry(ROOT), args.kind, args.record_id,
+                                  args.bucket, args.path, read_back=args.read_back, hf=args.hf)
         else:
             result = datasets.validate_manifest(args.manifest, root=args.root)
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
@@ -169,7 +196,7 @@ def main(argv: list[str] | None = None) -> int:
     print(json.dumps(result, ensure_ascii=False, indent=2))
     if args.action == "compare":
         return 2 if not result["comparable"] else 0
-    if args.action == "validate":
+    if args.action in ("validate", "handoff", "archive"):
         return 2 if result["errors"] else 0
     return 0
 

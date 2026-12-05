@@ -242,6 +242,17 @@ def _exit_ray_mask_cost(endpoint, mask, width, height, radius, align_weight):
     return cost if cost < radius else math.inf
 
 
+def rank_exit_masks(endpoint, masks, radius):
+    """Return nearby instance indices ordered by exit support and stable mask index."""
+    ranked = []
+    for index, mask in enumerate(masks):
+        height, width = mask.shape
+        cost = _exit_ray_mask_cost(endpoint, mask, width, height, radius, 4.0)
+        if math.isfinite(cost):
+            ranked.append((cost, index))
+    return [index for _, index in sorted(ranked)]
+
+
 def _assign_global(endpoints, masks, width, height, radius, capacity, align_weight, cost_fn, reject=None):
     if not endpoints or not masks or capacity <= 0:
         return {}, list(range(len(endpoints)))

@@ -26,16 +26,17 @@
       "license": "AGPL-3.0"
     },
     "policy": {
-      "model_id": "jumper-bc-v7-32bin-v1",
+      "model_id": "jumper-trace-policy-2.0",
       "task": "jumper-trace-policy",
-      "display_name": "跳线追踪策略 1.1",
+      "display_name": "跳线追踪策略",
       "repo_id": "BreadTopo/jumper-trace-policy",
-      "release_version": "1.1",
-      "revision": "a310a7eff5e311c18b4d5354aba1133d6543b887",
+      "release_version": "2.0",
+      "revision": "a93f1c3f25986b7931a335dd99998e0d831de6f8",
       "filename": "model.pt",
-      "sha256": "9f72506a3b57c0cf1f273c925a867ef3f98768c318753e446fe0e07c8167092f",
+      "sha256": "ea69366668eeecde241cdfca8e1fd891cd86692ed6e2ac1611495112d3536567",
       "license": "AGPL-3.0",
-      "mask_input": "instance"
+      "mask_input": "instance",
+      "bc_preset": "path-mask-recovery"
     }
   },
   "route_dependencies": {

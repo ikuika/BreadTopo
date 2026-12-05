@@ -78,6 +78,10 @@ def load_public_catalog(path: Path | None = None) -> dict:
             not isinstance(revision, str) or not COMMIT_REVISION.fullmatch(revision)
         ):
             raise ValueError(f"{source}: models.{role}.revision 必须为空或完整 Hugging Face commit SHA")
+        if "bc_preset" in model and (role != "policy"
+                                     or not isinstance(model["bc_preset"], str)
+                                     or not model["bc_preset"].strip()):
+            raise ValueError(f"{source}: models.{role}.bc_preset 必须是 BC 策略的非空预设")
 
     dependencies = document.get("route_dependencies")
     expected_dependencies = {
@@ -125,7 +129,7 @@ def public_model_entry(role: str, local_path: str | Path | None = None, *,
         raise ValueError(f"公开源码切片的模型目录不包含职责：{role}")
     model = models[role]
     if local_path is not None:
-        path = Path(local_path).expanduser().resolve()
+        path = Path(local_path).expanduser().absolute()
         if not path.is_file():
             raise ValueError(f"本地权重不存在：{path}")
     else:
@@ -145,10 +149,11 @@ def public_model_entry(role: str, local_path: str | Path | None = None, *,
                 ) from exc
             downloader = hf_hub_download
         try:
+            # Hub snapshots link to hash-named blobs. Keep the .pt name for model loaders.
             path = Path(downloader(
                 repo_id=model["repo_id"], filename=model["filename"],
                 revision=revision,
-            )).expanduser().resolve()
+            )).expanduser().absolute()
         except Exception as exc:
             raise ValueError(
                 f"下载 {model['repo_id']}@{revision} 失败：{exc}"
@@ -175,6 +180,7 @@ def public_model_entry(role: str, local_path: str | Path | None = None, *,
         "release_version": model["release_version"],
         "channels": channels,
         "mask_input": model.get("mask_input"),
+        **({"bc_preset": model["bc_preset"]} if "bc_preset" in model else {}),
     }
 
 

@@ -26,6 +26,10 @@ import cv2
 from torch.utils.data import DataLoader
 
 from .dataset import GroupedSampler, TraceDataset, parse_crossing_angle_weights
+from .future_path import (
+    FUTURE_PATH_VERSION, FuturePathHead, action_walk_accuracy, direction_scores,
+    joint_parameter_groups, path_scores,
+)
 from .geometry import ACTION_DIRS
 from .index_splits import split_index
 from .checkpoint import (
@@ -51,12 +55,13 @@ def lr_factor(epoch: int, epochs: int, warmup_epochs: int = 0) -> float:
 def _loader(index: Path, batch: int, workers: int, training: bool, bins: int = ACTION_DIRS,
             perturb_history: bool = True, corrections: Path | None = None,
             correction_ratio: float = 0.35, focused_correction_ratio: float = 0.0,
-            correction_resample: bool = True, identity_channel: bool = False,
-            seed: int = 0, **kwargs) -> DataLoader:
+            correction_resample: bool = True, correction_extra: bool = False,
+            identity_channel: bool = False, seed: int = 0, **kwargs) -> DataLoader:
     dataset = TraceDataset(index, bins=bins, perturb_history=perturb_history,
                            corrections=corrections, correction_ratio=correction_ratio,
                            focused_correction_ratio=focused_correction_ratio,
                            correction_resample=correction_resample,
+                           correction_extra=correction_extra,
                            identity_channel=identity_channel, seed=seed, **kwargs)
     dataset.set_training(training)
     sampler = GroupedSampler(dataset, seed=seed) if training else None
@@ -198,6 +203,278 @@ def _train_walk_residual(options, train_loader, val_loader, checkpoint: dict) ->
         (options.out / "history.json").write_text(json.dumps(history, indent=2) + "\n")
 
 
+def _evaluate_future_path(model: TracePolicy, head: FuturePathHead, loader: DataLoader,
+                          weights: torch.Tensor, device: str, bins: int) -> dict:
+    """同一批 val 样本上同时给出动作头与路径头指标（冻结与联合训练共用）。"""
+    model.eval()
+    head.eval()
+    accumulator = _new_accumulator(device, bins + 2)
+    predictions, targets, labels, logits = [], [], [], []
+    loss, count = 0.0, 0
+    with torch.no_grad():
+        for batch in loader:
+            state = batch["state"].to(device, non_blocking=True,
+                                      memory_format=torch.channels_last)
+            embedding = model.encode(state)
+            action_logits, gap = model.predict(embedding)
+            _accumulate(accumulator, action_logits.float(), gap.float(), batch, weights, bins)
+            prediction = head(embedding)
+            target = batch["future"].to(device, non_blocking=True)
+            loss += float(torch.nn.functional.smooth_l1_loss(prediction, target)) * len(target)
+            count += len(target)
+            predictions.append(prediction.cpu())
+            targets.append(target.cpu())
+            labels.append(batch["action"])
+            logits.append(action_logits.float().cpu())
+    label = torch.cat(labels)
+    prediction, target = torch.cat(predictions), torch.cat(targets)
+    return {
+        "loss": loss / max(1, count),
+        "action": _summarize(accumulator, bins, bins + 1),
+        "action_walk_acc": action_walk_accuracy(torch.cat(logits), label, bins),
+        "path": path_scores(prediction, target, label, bins),
+        "direction": direction_scores(prediction, target, torch.cat(logits), label, bins),
+    }
+
+
+def _train_future_path(options, train_loader, val_loader, checkpoint: dict) -> None:
+    model, bins = policy_from_checkpoint(checkpoint)
+    model.requires_grad_(False).to(options.device, memory_format=torch.channels_last).eval()
+    head = FuturePathHead(model.action.in_features, options.future_horizon).to(options.device)
+    # DAgger 微调从已有路径头继续：--init-weights 自带同 horizon 的 future_path 时直接加载，
+    # 不带路径头时沿用随机初始化行为。
+    payload = checkpoint.get("future_path")
+    if payload is not None:
+        if payload.get("version") != FUTURE_PATH_VERSION:
+            raise ValueError(f"初始检查点路径头版本 {payload.get('version')} 不受支持")
+        if int(payload["horizon"]) != options.future_horizon:
+            raise ValueError(f"初始检查点路径头 horizon={payload['horizon']} "
+                             f"与 --future-horizon {options.future_horizon} 不一致")
+        head.load_state_dict(payload["state_dict"])
+    optimizer = torch.optim.AdamW(head.parameters(), lr=options.lr)
+    # 动作头只用于对照，argmax 与类别权重无关；这里用均匀权重避免重复统计训练分布。
+    weights = torch.ones(bins + 2, device=options.device)
+    history = []
+    best = math.inf
+    best_record = None
+    for epoch in range(options.epochs):
+        started = time.time()
+        train_loader.dataset.set_epoch(epoch)
+        head.train()
+        total_loss, total_count = 0.0, 0
+        for batch in train_loader:
+            with torch.no_grad():
+                embedding = model.encode(batch["state"].to(
+                    options.device, non_blocking=True, memory_format=torch.channels_last))
+            target = batch["future"].to(options.device, non_blocking=True)
+            optimizer.zero_grad(set_to_none=True)
+            loss = torch.nn.functional.smooth_l1_loss(head(embedding), target)
+            loss.backward()
+            optimizer.step()
+            total_loss += float(loss.detach()) * len(target)
+            total_count += len(target)
+        scores = _evaluate_future_path(model, head, val_loader, weights, options.device, bins)
+        record = {"epoch": epoch, "seconds": round(time.time() - started, 1),
+                  "train_loss": total_loss / max(1, total_count), "val": scores}
+        history.append(record)
+        print(json.dumps(record), flush=True)
+        payload = make_policy_checkpoint(
+            model.state_dict(), bins=bins, in_channels=model.input_channels,
+            center=model.center, mask_input=options.resolved_mask_input,
+            epoch=epoch, seed=options.seed, lr=options.lr,
+            future_path={"version": FUTURE_PATH_VERSION, "horizon": options.future_horizon,
+                         "state_dict": head.state_dict(), "val": scores},
+        )
+        improved = scores["loss"] < best
+        for name in ("last", "best") if improved else ("last",):
+            temporary = options.out / f".{name}.pt.tmp"
+            torch.save(payload, temporary)
+            os.replace(temporary, options.out / f"{name}.pt")
+        if improved:
+            best, best_record = scores["loss"], record
+        (options.out / "history.json").write_text(json.dumps(history, indent=2) + "\n")
+    comparison = {
+        "future_path_version": FUTURE_PATH_VERSION,
+        "horizon": options.future_horizon,
+        "bins": bins,
+        "selected_epoch": best_record["epoch"],
+        "selection": "val 路径 smooth_l1 最低",
+        "val_path_loss": best,
+        "action_head": {**best_record["val"]["action"],
+                        "walk_acc": best_record["val"]["action_walk_acc"]},
+        "path_head": best_record["val"]["path"],
+        "direction": best_record["val"]["direction"],
+    }
+    (options.out / "comparison.json").write_text(json.dumps(comparison, indent=2) + "\n")
+    print(json.dumps(comparison, indent=2), flush=True)
+
+
+def _class_weights(dataset, classes: int, device: str) -> torch.Tensor:
+    """标准训练的温和再平衡权重：1/sqrt(freq)，上限 4 倍。"""
+    counts = torch.zeros(classes)
+    for line in dataset.lines:
+        for action in line["actions"]:
+            counts[action["action"]] += 1
+    frequency = counts / counts.sum().clamp_min(1)
+    return (1.0 / frequency.clamp_min(1e-6)).sqrt().clamp(max=4.0).to(device)
+
+
+def _train_future_path_joint(options, train_loader, val_loader, checkpoint: dict) -> None:
+    """解冻 encoder 的损失消融训练（``--joint-loss``）。
+
+    - ``both``：动作 CE + 0.5×jump gap + ``--path-loss-weight``×路径 smooth_l1，
+      按 val 路径 loss 选轮（历史 Joint-v1）。
+    - ``action``：只算动作/跳距，不建路径头（BC-only），按 val ``balanced_head`` 选轮。
+    - ``path``：冻结 action/gap，只训 encoder（body + 读出头）与路径头（Path-only），
+      按 val 路径 loss 选轮。此时路径项权重取 1，使 encoder 的 ``--encoder-lr``
+      与实际梯度尺度对应，不受 Joint 里平衡用的 4 倍缩放影响。
+
+    encoder（body + 256 维读出头）用 ``--encoder-lr``，其余可训练参数用 ``--lr``。
+    """
+    mode = options.joint_loss
+    model, bins = policy_from_checkpoint(checkpoint)
+    model.requires_grad_(True).to(options.device, memory_format=torch.channels_last)
+    head = (None if mode == "action"
+            else FuturePathHead(model.action.in_features, options.future_horizon).to(options.device))
+    frozen: list[str] = []
+    if mode == "path":
+        model.action.requires_grad_(False)
+        model.gap.requires_grad_(False)
+        frozen = ["action", "gap"]
+    unfrozen = {"both": ["body", "head", "action", "gap", "future_path"],
+                "action": ["body", "head", "action", "gap"],
+                "path": ["body", "head", "future_path"]}[mode]
+    path_weight = 1.0 if mode == "path" else options.path_loss_weight
+    classes = bins + 2
+    weights = _class_weights(train_loader.dataset, classes, options.device)
+    optimizer = torch.optim.AdamW(joint_parameter_groups(
+        model, head, options.encoder_lr, options.lr, weight_decay=1e-4))
+    scheduler = torch.optim.lr_scheduler.LambdaLR(
+        optimizer, lambda epoch: lr_factor(epoch, options.epochs, options.warmup_epochs))
+    scaler = torch.amp.GradScaler("cuda", enabled=options.device.startswith("cuda"))
+    joint_training = {
+        "joint_loss": mode,
+        "unfrozen": unfrozen,
+        "frozen": frozen,
+        "encoder_lr": options.encoder_lr,
+        "head_lr": options.lr,
+        "path_loss_weight": 0.0 if mode == "action" else path_weight,
+        "init_weights": str(options.init_weights),
+        "batch_norm": "train",
+    }
+    history = []
+    best = -math.inf if mode == "action" else math.inf
+    best_record = None
+    for epoch in range(options.epochs):
+        started = time.time()
+        train_loader.dataset.set_epoch(epoch)
+        model.train()
+        if head is not None:
+            head.train()
+        total_loss = total_action = total_path = 0.0
+        total_count = 0
+        for batch in train_loader:
+            state = batch["state"].to(options.device, non_blocking=True,
+                                      memory_format=torch.channels_last)
+            label = batch["action"].to(options.device, non_blocking=True)
+            optimizer.zero_grad(set_to_none=True)
+            with torch.amp.autocast("cuda", enabled=options.device.startswith("cuda")):
+                embedding = model.encode(state)
+                if mode == "action":
+                    logits, gap = model.predict(embedding)
+                    gap_target = batch["gap"].to(options.device, non_blocking=True)
+                    action_loss = torch.nn.functional.cross_entropy(logits, label, weight=weights)
+                    jump_mask = label == bins
+                    gap_loss = (torch.nn.functional.smooth_l1_loss(
+                                    gap[jump_mask], gap_target[jump_mask])
+                                if bool(jump_mask.any()) else action_loss.new_zeros(()))
+                    path_loss = action_loss.new_zeros(())
+                    loss = action_loss + 0.5 * gap_loss
+                else:
+                    target = batch["future"].to(options.device, non_blocking=True)
+                    path_loss = torch.nn.functional.smooth_l1_loss(head(embedding), target)
+                    if mode == "path":
+                        action_loss = path_loss.new_zeros(())
+                        loss = path_weight * path_loss
+                    else:
+                        logits, gap = model.predict(embedding)
+                        gap_target = batch["gap"].to(options.device, non_blocking=True)
+                        action_loss = torch.nn.functional.cross_entropy(
+                            logits, label, weight=weights)
+                        jump_mask = label == bins
+                        gap_loss = (torch.nn.functional.smooth_l1_loss(
+                                        gap[jump_mask], gap_target[jump_mask])
+                                    if bool(jump_mask.any()) else action_loss.new_zeros(()))
+                        loss = action_loss + 0.5 * gap_loss + path_weight * path_loss
+            scaler.scale(loss).backward()
+            scaler.step(optimizer)
+            scaler.update()
+            count = len(label)
+            total_loss += float(loss.detach()) * count
+            total_action += float(action_loss.detach()) * count
+            total_path += float(path_loss.detach()) * count
+            total_count += count
+        scheduler.step()
+        if mode == "action":
+            scores = evaluate(model, val_loader, weights, options.device, bins, bins + 1)
+            val_record = {"action": scores}
+        else:
+            scores = _evaluate_future_path(model, head, val_loader, weights,
+                                           options.device, bins)
+            val_record = scores
+        record = {"epoch": epoch, "seconds": round(time.time() - started, 1),
+                  "lr": {"encoder": round(optimizer.param_groups[0]["lr"], 8),
+                         "heads": round(optimizer.param_groups[1]["lr"], 8)},
+                  "train": {"loss": total_loss / max(1, total_count),
+                            "action": total_action / max(1, total_count),
+                            "path": total_path / max(1, total_count)},
+                  "val": val_record}
+        history.append(record)
+        print(json.dumps(record), flush=True)
+        fields = {"future_path": {"version": FUTURE_PATH_VERSION,
+                                  "horizon": options.future_horizon,
+                                  "state_dict": head.state_dict(),
+                                  "joint_training": joint_training, "val": scores},
+                  } if head is not None else {"joint_training": joint_training}
+        payload = make_policy_checkpoint(
+            model.state_dict(), bins=bins, in_channels=model.input_channels,
+            center=model.center, mask_input=options.resolved_mask_input,
+            epoch=epoch, seed=options.seed, lr=options.lr, **fields,
+        )
+        improved = (scores["balanced_head"] > best if mode == "action"
+                    else scores["loss"] < best)
+        for name in ("last", "best") if improved else ("last",):
+            temporary = options.out / f".{name}.pt.tmp"
+            torch.save(payload, temporary)
+            os.replace(temporary, options.out / f"{name}.pt")
+        if improved:
+            best, best_record = (scores["balanced_head"] if mode == "action"
+                                 else scores["loss"]), record
+        (options.out / "history.json").write_text(json.dumps(history, indent=2) + "\n")
+    selection = ("val balanced_head 最高" if mode == "action"
+                 else "val 路径 smooth_l1 最低")
+    comparison = {
+        "joint_loss": mode,
+        "future_path_version": FUTURE_PATH_VERSION,
+        "horizon": 0 if mode == "action" else options.future_horizon,
+        "bins": bins,
+        "selected_epoch": best_record["epoch"],
+        "selection": selection,
+        "best_score": round(float(best), 6),
+        "joint_training": joint_training,
+    }
+    if mode == "action":
+        comparison["action_head"] = best_record["val"]["action"]
+    else:
+        comparison["val_path_loss"] = best
+        comparison["action_head"] = {**best_record["val"]["action"],
+                                     "walk_acc": best_record["val"]["action_walk_acc"]}
+        comparison["path_head"] = best_record["val"]["path"]
+        comparison["direction"] = best_record["val"]["direction"]
+    (options.out / "comparison.json").write_text(json.dumps(comparison, indent=2) + "\n")
+    print(json.dumps(comparison, indent=2), flush=True)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--index", type=Path, required=True)
@@ -227,6 +504,24 @@ def main() -> None:
                         help="冻结已有 CNN BC，只训练走路方向的桶内 sin/cos 残差")
     parser.add_argument("--walk-residual-batches", type=int,
                         help="桶内残差每轮最多训练的 batch 数，省略时使用全部训练样本")
+    parser.add_argument("--future-path", action="store_true",
+                        help="冻结已有 CNN BC 的 encoder 与动作头，只训练未来路径预测头，"
+                             "并在同一 val 上输出动作头与路径头的准确率对照")
+    parser.add_argument("--future-horizon", type=int, default=4,
+                        help="预测未来多少个 8px 动作步的 waypoint（默认 4，即前方 32px）")
+    parser.add_argument("--future-path-joint", action="store_true",
+                        help="隐含 --future-path：解冻 encoder，多任务联合训练动作/跳距/路径头；"
+                             "损失为动作 CE + 0.5×jump gap + --path-loss-weight×路径 smooth_l1")
+    parser.add_argument("--joint-loss", choices=("both", "action", "path"), default=None,
+                        help="联合训练的损失消融：both=动作+跳距+路径（默认）；"
+                             "action=只训动作/跳距、不建路径头（BC-only）；"
+                             "path=冻结动作/跳距头、只训 encoder+路径头（Path-only）；"
+                             "仅用于 --future-path-joint")
+    parser.add_argument("--encoder-lr", type=float, default=None,
+                        help="联合训练时 encoder（body+读出头）的学习率，默认 5e-5；仅用于 --future-path-joint")
+    parser.add_argument("--path-loss-weight", type=float, default=None,
+                        help="联合训练里路径 smooth_l1 的权重，默认 4（与动作 CE 的 encoder 梯度量级相当）；"
+                             "仅用于 --future-path-joint")
     parser.add_argument("--perturb-history", action=argparse.BooleanOptionalAction, default=True,
                         help="训练时同步扰动偏移样本的历史路径（默认开启，避免路径通道泄漏答案）")
     parser.add_argument("--crossing-hard", action=argparse.BooleanOptionalAction, default=True,
@@ -265,6 +560,8 @@ def main() -> None:
                         help="有换线窗口的图片中，从定向池额外抽取纠偏样本的概率")
     parser.add_argument("--correction-resample", action=argparse.BooleanOptionalAction, default=True,
                         help="每 epoch 重新随机抽取纠偏替换；--no-correction-resample 复现旧固定种子行为")
+    parser.add_argument("--correction-extra", action=argparse.BooleanOptionalAction, default=False,
+                        help="纠偏状态作为额外样本追加，不替换普通状态；保留全量正常监督")
     parser.add_argument("--identity-channel", action=argparse.BooleanOptionalAction, default=False,
                         help="增加第 6 通道：目标线实例掩膜（索引需带 mask 字段；纠偏样本需带自身 mask）")
     parser.add_argument("--identity-mask-mix", type=float, default=0.0,
@@ -284,6 +581,22 @@ def main() -> None:
                              "默认 5（并集约覆盖原图 ±40px），必须是 >=3 的奇数")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     options = parser.parse_args()
+    if options.future_path_joint:
+        options.future_path = True
+        if options.joint_loss is None:
+            options.joint_loss = "both"
+        if options.joint_loss == "action" and options.path_loss_weight is not None:
+            parser.error("--joint-loss action 不训练路径头，不能设置 --path-loss-weight")
+        if options.encoder_lr is None:
+            options.encoder_lr = 5e-5
+        if options.path_loss_weight is None:
+            options.path_loss_weight = 4.0
+        if options.encoder_lr <= 0 or options.path_loss_weight <= 0:
+            parser.error("--encoder-lr 和 --path-loss-weight 必须为正")
+    elif options.encoder_lr is not None or options.path_loss_weight is not None:
+        parser.error("--encoder-lr 和 --path-loss-weight 仅用于 --future-path-joint")
+    elif options.joint_loss is not None:
+        parser.error("--joint-loss 仅用于 --future-path-joint")
     if options.walk_residual_batches is not None and (
             not options.walk_residual or options.walk_residual_batches < 1):
         parser.error("--walk-residual-batches 仅用于 --walk-residual，且必须为正")
@@ -301,8 +614,28 @@ def main() -> None:
                 or residual_checkpoint.get("in_channels", 5) != (6 if options.identity_channel else 5)
                 or residual_checkpoint.get("center", 5) != options.center):
             parser.error("--walk-residual 需要无残差的纯 CNN 检查点，且桶数、输入通道和读出窗口须匹配")
+    future_checkpoint = None
+    if options.future_path:
+        if (options.init_weights is None or options.resume or options.walk_residual
+                or options.save_every_epoch):
+            parser.error("--future-path 需要 --init-weights，且不支持 --resume、--walk-residual "
+                         "和 --save-every-epoch")
+        if options.future_horizon < 1:
+            parser.error("--future-horizon 必须为正")
+        future_checkpoint = torch.load(options.init_weights, map_location="cpu", weights_only=True)
+        validate_checkpoint_schema(future_checkpoint)
+        if (future_checkpoint.get("gru_hidden") or future_checkpoint.get("rl") is not None
+                or "walk_residual" in future_checkpoint
+                or future_checkpoint.get("bins", ACTION_DIRS) != options.bins
+                or future_checkpoint.get("in_channels", 5) != (6 if options.identity_channel else 5)
+                or future_checkpoint.get("center", 5) != options.center):
+            parser.error("--future-path 需要无残差的纯 CNN 检查点，且桶数、输入通道和读出窗口须匹配")
+    if options.future_horizon != 4 and not options.future_path:
+        parser.error("--future-horizon 仅用于 --future-path")
     if not 0 <= options.correction_ratio <= 1:
         parser.error("--correction-ratio 必须在 0 到 1 之间")
+    if options.correction_extra and options.corrections is None:
+        parser.error("--correction-extra 需要 --corrections")
     if not 0 <= options.focused_correction_ratio <= 1:
         parser.error("--focused-correction-ratio 必须在 0 到 1 之间")
     if not 0 <= options.cold_start_ratio <= 1:
@@ -369,11 +702,16 @@ def main() -> None:
           "identity_dropout", options.identity_dropout,
           "identity_corruption", identity_corruption,
           "backtrack_ratio", options.backtrack_ratio,
-          "warmup_epochs", options.warmup_epochs, "resume", options.resume, flush=True)
+          "warmup_epochs", options.warmup_epochs, "resume", options.resume,
+          "joint_loss", options.joint_loss, flush=True)
+    # BC-only 臂不建路径头，也不生成 future 目标，避免无谓的 waypoint 计算与 batch 字段。
+    future_horizon = (options.future_horizon
+                      if options.future_path and options.joint_loss != "action" else 0)
     train_loader = _loader(Path(split["paths"]["train"]), options.batch, options.workers, True,
                            options.bins, options.perturb_history, options.corrections,
                            options.correction_ratio, options.focused_correction_ratio,
                            correction_resample=options.correction_resample,
+                           correction_extra=options.correction_extra,
                            identity_channel=options.identity_channel,
                            identity_mask_mix=options.identity_mask_mix,
                            identity_dropout=options.identity_dropout,
@@ -394,13 +732,15 @@ def main() -> None:
                            color_jitter=options.color_jitter,
                            backtrack_ratio=options.backtrack_ratio,
                            walk_residual=options.walk_residual,
+                           future_horizon=future_horizon,
                            seed=options.seed)
     val_workers = options.workers // 2
     if options.workers > 0 and not options.walk_residual:
         val_workers = max(2, val_workers)
     val_loader = _loader(Path(split["paths"]["val"]), options.batch, val_workers,
                          False, options.bins, identity_channel=options.identity_channel,
-                         walk_residual=options.walk_residual)
+                         walk_residual=options.walk_residual,
+                         future_horizon=future_horizon)
     print(f"samples train={len(train_loader.dataset)} val={len(val_loader.dataset)}", flush=True)
     if options.crossing_hard:
         print("crossing", train_loader.dataset.crossing_stats,
@@ -408,10 +748,17 @@ def main() -> None:
     if options.corrections:
         corrections = train_loader.dataset.corrections
         print(f"corrections images={len(corrections)} states={sum(map(len, corrections.values()))} "
-              f"ratio={options.correction_ratio} resample={options.correction_resample}", flush=True)
+              f"ratio={options.correction_ratio} resample={options.correction_resample} "
+              f"extra={options.correction_extra}", flush=True)
 
     if residual_checkpoint is not None:
         _train_walk_residual(options, train_loader, val_loader, residual_checkpoint)
+        return
+    if future_checkpoint is not None:
+        if options.future_path_joint:
+            _train_future_path_joint(options, train_loader, val_loader, future_checkpoint)
+        else:
+            _train_future_path(options, train_loader, val_loader, future_checkpoint)
         return
 
     device = options.device

@@ -108,6 +108,16 @@ class BoardSpec:
                 return item
         raise KeyError(hole_id)
 
+    def funnel_entry_mm(self):
+        """实拍参考孔口的上沿、导入口净宽和入口深度，后段孔身照旧。"""
+        # 实拍中 1 号孔右缘到 3 号孔左缘为 60 px，再加 42 px 上沿得到两个孔距。
+        reference_pitch_px = (60 + 42) / 2
+        mouth = round(self.pitch * 42 / reference_pitch_px, 3)
+        throat = round(self.pitch * 22 / reference_pitch_px, 3)
+        if not 0.76 <= throat < mouth < self.pitch or self.hole_bore >= mouth:
+            raise ValueError("漏斗孔口比例与板型孔径不兼容")
+        return mouth, throat, max(self.hole_countersink, 0.47)
+
     def world_holes(self, rail_recess=True, base_offset_mm=None):
         """返回 [(Hole, (x, y, z)), ...]，单位毫米。
 

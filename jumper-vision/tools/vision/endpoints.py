@@ -170,7 +170,8 @@ def hole_for_with_keypoint_fallback(endpoint, board_pose, pose_source, options,
     - 两路冲突时比较两个估计点到各自孔心的像素距离，采用更近者；
       被放弃的孔号记入 `conflict`，来源带 `_conflict`（采用位姿）或
       `_keypoint`（采用出口对称点）。
-    - 位姿反解失败（uncertain/ambiguous）时，出口对称点只要落在
+    - 可选 review / prefer-pose 策略将未解决的孔号冲突留给复核，并保留两个候选。
+    - 默认下位姿反解失败（uncertain/ambiguous）时，出口对称点只要落在
       最近孔的一个孔距内就接管。
     """
     primary = hole_for(endpoint, board_pose, pose_source, options,
@@ -192,6 +193,11 @@ def hole_for_with_keypoint_fallback(endpoint, board_pose, pose_source, options,
 
     hole_id, hole, distance, source, candidate = primary
     base_source = source.removesuffix("_uncertain").removesuffix("_ambiguous")
+    policy = getattr(options, "hole_conflict_policy", "legacy")
+    if policy != "legacy" and candidate is not None and candidate != keypoint_id:
+        if policy == "prefer-pose" and hole_id is not None:
+            return hole_id, hole, distance, f"{source}_conflict", candidate, keypoint_id
+        return None, hole, distance, f"{base_source}_conflict_review", candidate, keypoint_id
     if hole_id is None:
         return keypoint_id, keypoint_hole, keypoint_distance, \
             f"{base_source}_keypoint", keypoint_id, None

@@ -106,12 +106,14 @@ def _board_base(spec):
         obj.data.materials.append(material)
 
 
-def _lighting(scene, rng, target, photo_shadow_ratio=0.0):
+def _lighting(scene, rng, target, photo_shadow_ratio=0.0, profile="studio"):
     background = rng.choice(("wood", "grey", "white", "dark"))
     table = board_scene.add_table(background)
     table.rotation_euler.z = rng.uniform(0.0, math.pi)
     world_color = [rng.uniform(0.61, 0.80), 0.74, rng.uniform(0.69, 0.87)]
     world_strength = rng.uniform(0.23, 0.50)
+    if profile == "indoor-low":
+        world_strength *= 0.52
     board_scene.add_world(scene, world_color, world_strength)
     key_azimuth = rng.uniform(-180.0, 180.0)
     setups = [
@@ -129,6 +131,15 @@ def _lighting(scene, rng, target, photo_shadow_ratio=0.0):
     objects = [table]
     lights = []
     for index, (azimuth, elevation, distance, power, size) in enumerate(setups):
+        if profile == "indoor-low":
+            if index == 0:
+                # 靠近板子的一侧小灯，板上出现可见的距离衰减与局部投影。
+                elevation -= 7.0
+                distance *= 0.75
+                power *= 0.43
+                size *= 0.66
+            else:
+                power *= 0.35 if index == 1 else 0.55
         az, el = math.radians(azimuth), math.radians(elevation)
         direction = Vector((math.cos(el) * math.cos(az), math.cos(el) * math.sin(az), math.sin(el)))
         location = Vector(target) + distance * direction
@@ -355,7 +366,7 @@ def _annotate_jumper(jumper, projection, holes_by_id):
             "pin_tip": projection.keypoint(end.pin_tip_mm),
             "housing_part_id": i + 1, "contact_part_id": i + 3,
         })
-    return {
+    item = {
         "instance_id": jumper.instance_id, "category": "dupont_male_male",
         "color": jumper.color, "jacket_srgb_hex": "#" + COLORS[jumper.color],
         "wire_diameter_mm": round(jumper.diameter_mm, 5), "pin_width_mm": PIN_WIDTH_MM,
@@ -366,6 +377,9 @@ def _annotate_jumper(jumper, projection, holes_by_id):
         "endpoints": ends,
         "centerline": [projection.keypoint(p) for p in jumper.centerline_mm],
     }
+    if jumper.nominal_length_mm is not None:
+        item["nominal_wire_length_mm"] = jumper.nominal_length_mm
+    return item
 
 
 def _exit_visibility(jumper, projection, surface, part_ids, board_surface):
@@ -434,6 +448,8 @@ def _args():
                         help="每张的跳线数量：一个值为固定数量，两个值为闭区间抽样")
     parser.add_argument("--holes", type=str, nargs=2, action="append", metavar=("HOLE_1", "HOLE_2"),
                         help="指定一根线的孔对，可重复；重复顺序即实例顺序")
+    parser.add_argument("--wire-lengths", type=float, nargs="+", metavar="MM",
+                        help="名义自由线长档位；缺省沿用 50、75、100、150 mm 及旧跨距筛选")
     parser.add_argument("--placement-order", choices=("auto", "jumpers-first"), default="auto",
                         help="auto 时随机混合场景先放电阻；jumpers-first 先放跳线再避让电阻，便于固定跳线布局做对照")
     parser.add_argument("--framing", choices=("components", "board"), default="components",
@@ -451,6 +467,8 @@ def _args():
                         help="覆盖默认 5mm 最小弯曲半径（发夹族默认 2.8mm）")
     parser.add_argument("--photo-shadow-ratio", type=float, default=0.0,
                         help="追加低 elevation 小面积主光的概率，制造照片样清晰投影阴影")
+    parser.add_argument("--lighting", choices=("studio", "indoor-low"), default="studio",
+                        help="indoor-low 使用靠近板侧的小灯和弱补光，模拟较暗、不均匀的室内照明")
     parser.add_argument("--focus-fstop", type=float, default=None, metavar="F",
                         help="启用景深，指定光圈 f 值；默认关闭")
     parser.add_argument("--focus-height", type=float, default=0.0, metavar="MM",
@@ -460,6 +478,8 @@ def _args():
     parser.add_argument("--denoise", action=argparse.BooleanOptionalAction, default=False,
                         help="是否启用降噪；实测降噪每张多耗 2.2 s 且画面无可见差异，默认关闭")
     parser.add_argument("--board-model", choices=("v1", "v2"), default="v2")
+    parser.add_argument("--board-finish", choices=build.BOARD_FINISHES, default="standard",
+                        help="v2 实拍参考饰面；photo-funnel 含立体漏斗孔口和孔内夹片")
     parser.add_argument("--board-config", type=Path)
     parser.add_argument("--texture", type=Path)
     parser.add_argument("--save-blend", action="store_true")
@@ -468,6 +488,13 @@ def _args():
         parser.error("--focus-fstop 必须大于 0")
     if not -1 <= options.light_warmth <= 1:
         parser.error("--light-warmth 必须在 -1 到 1 之间")
+    if options.wire_lengths is not None and (
+        any(not math.isfinite(length) or length <= 6 for length in options.wire_lengths)
+        or len(set(options.wire_lengths)) != len(options.wire_lengths)
+    ):
+        parser.error("--wire-lengths 须为大于 6 mm 的互异有限值")
+    if options.board_finish != "standard" and options.board_model != "v2":
+        parser.error("实拍参考饰面仅支持 --board-model v2")
     if options.stride < 1:
         parser.error("stride 必须为正数")
     if min(options.resolution) < 256 or options.samples < 1 or options.count < 1 or options.start_index < 0:
@@ -523,6 +550,7 @@ def _build_components(options, spec, index, board_surface, jumper_seed):
         "crossing_ratio": options.crossing_ratio,
         "hairpin_ratio": options.hairpin_ratio,
         "min_bend_radius_mm": options.min_bend_radius,
+        "wire_lengths_mm": options.wire_lengths,
     }
     if options.component_adapter is not None:
         return options.component_adapter.build_components(
@@ -577,7 +605,10 @@ def _capture(options, scene, spec, board, world_holes, board_corners, board_surf
         # 空板负样本：没有跳线几何，跳过表面构建与掩膜。
         groups, surface, part_ids, surface_vertices, surface_triangles = {}, None, {}, [], []
     top_z = (spec.thickness + spec.base_offset) / 1000.0
-    objects, lighting = _lighting(scene, scene_rng, (0.0, 0.0, top_z), options.photo_shadow_ratio)
+    objects, lighting = _lighting(scene, scene_rng, (0.0, 0.0, top_z), options.photo_shadow_ratio,
+                                  options.lighting)
+    if options.lighting != "studio":
+        lighting["lighting_profile"] = options.lighting
     board_bounds = _box_corners([*board_corners, (0.0, 0.0, 0.0)])
     component_vertices = [vertex for vertices in groups.values() for vertex in vertices]
     bounds = board_bounds
@@ -606,9 +637,16 @@ def _capture(options, scene, spec, board, world_holes, board_corners, board_surf
         "post": {"focus_fstop": options.focus_fstop, "focus_height_mm": options.focus_height,
                  "light_warmth": options.light_warmth},
     }
+    if options.wire_lengths is not None:
+        meta["render"]["wire_lengths_mm"] = options.wire_lengths
     data = labels.build_labels(scene, camera, board, spec, world_holes, board_corners, meta)
     stamp("labels")
     data["board"]["model"] = options.board_model
+    if options.board_finish != "standard":
+        data["board"]["finish"] = options.board_finish
+    if options.board_finish == "photo-funnel":
+        mouth_mm, throat_mm, depth_mm = spec.funnel_entry_mm()
+        data["board"].update(hole_mouth_mm=mouth_mm, hole_throat_mm=throat_mm, hole_countersink_mm=depth_mm)
     data["group"] = group
     holes_by_id = _annotate_holes(data, components, projection, surface, part_ids, board_surface,
                                  kinds, legacy=legacy)
@@ -697,7 +735,9 @@ def main():
         bpy.context.preferences.filepaths.file_preview_type = "NONE"
     spec = BoardSpec(options.board_config)
     world_holes = spec.world_holes()
-    board = build.build_board(spec, options.texture.resolve(), model=options.board_model)
+    board = build.build_board(
+        spec, options.texture.resolve(), model=options.board_model, finish=options.board_finish,
+    )
     if options.board_model == "v1":
         _board_base(spec)
     board_objects = set(bpy.data.objects)

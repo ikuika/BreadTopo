@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from importlib.util import find_spec
 
 import cv2
 import numpy as np
@@ -28,6 +29,50 @@ STOP_LABELS = {
     "step_limit": "达到步数上限",
 }
 
+# 开发预设固定一组用于诊断的推理参数；页面只发送预设名，由后端展开。
+_ADDITIVE_12 = {
+    "threshold": -1000.0,
+    "single_threshold": -0.4,
+    "path_head": True,
+    "path_steps": 3,
+    "jump": True,
+    "terminate": False,
+    "probe_terminate": True,
+    "mask_share": True,
+    "mask_share_path_px": 12.0,
+    "mask_share_additive": True,
+    "arrival_angle": 0.0,
+    "identity_assignment": "greedy",
+    "terminate_guard": True,
+    "jump_guard": True,
+    "probe_rescue": True,
+    "hypotheses": 2,
+    "arrival": 8.0,
+    "max_steps": 400,
+    "pair_mode": "evidence",
+    "imgsz": 1280,
+    "conf": 0.25,
+    "seg_conf": 0.25,
+    "seg_iou": 0.7,
+    "radius": 25.0,
+}
+BC_PRESETS = {"path-mask-recovery": _ADDITIVE_12}
+if find_spec(f"{__package__}.bc_development") is not None:
+    from .bc_development import LEGACY_PRESET_NAMES
+
+    BC_PRESETS.update(dict.fromkeys(LEGACY_PRESET_NAMES, _ADDITIVE_12))
+
+
+def resolve_request(request: dict) -> dict:
+    """Expand a controller preset before the shared photo pipeline runs."""
+    name = request.get("bc_preset")
+    if not name:
+        return request
+    preset = BC_PRESETS.get(str(name))
+    if preset is None:
+        raise ValueError(f"未知 BC 开发预设：{name}")
+    return {**request, **preset, "bc_preset": str(name)}
+
 
 def options(request: dict, crop_size: int) -> dict:
     """Return effective controller settings, including defaults and clamps."""
@@ -35,12 +80,19 @@ def options(request: dict, crop_size: int) -> dict:
     probe_step = float(min(max(float(request.get("probe_step", 4.0)), 0.5), 32.0))
     default_steps = max(6, int(round(48.0 / probe_step)))
     jump_refinement = str(request.get("jump_refinement", "off"))
+    path_head = bool(request.get("path_head", False))
+    hybrid_steps = int(min(max(int(request.get("hybrid_steps", 0)), 0), 4))
+    if hybrid_steps:
+        path_head = True
+    threshold = request.get("threshold")
+    if threshold is None:
+        threshold = -1000.0 if path_head else -0.8
     return {
         "crop_size": int(min(max(request.get("bc_size", crop_size), 64), 512)),
         "arrival": float(min(max(request.get("arrival", 8.0), 1.0), 64.0)),
         "arrival_angle": float(min(max(request.get("arrival_angle", 60.0), 0.0), 180.0)),
         "max_steps": int(min(max(request.get("max_steps", 400), 8), 2000)),
-        "threshold": float(min(max(request.get("threshold", -0.8), -20.0), 0.0)),
+        "threshold": float(min(max(float(threshold), -1001.0), 0.0)),
         "hypotheses": int(min(max(request.get("hypotheses", 2), 1), probe_count)),
         "probe_rescue": bool(request.get("probe_rescue", True)),
         "single_threshold": float(min(max(request.get("single_threshold", -0.6), -20.0), 0.0)),
@@ -55,13 +107,42 @@ def options(request: dict, crop_size: int) -> dict:
         "jump_refinement": (jump_refinement if jump_refinement in ("off", "landing", "reverse")
                             else "off"),
         "jump_guard": bool(request.get("jump_guard", False)),
+        "jump": request.get("jump"),
+        "terminate": request.get("terminate"),
+        "path_head": path_head,
+        "path_steps": int(min(max(int(request.get("path_steps", 1)), 1), 4)),
+        "arrival_check_all_waypoints": bool(request.get("arrival_check_all_waypoints", False)),
+        "hybrid_steps": hybrid_steps,
+        **({"hybrid_heading_once": bool(request.get(
+            "hybrid_heading_once", not request.get("hybrid_heading_per_step", False)))}
+           if hybrid_steps else {}),
+        "hybrid_arrival_final_only": bool(request.get("hybrid_arrival_final_only", False)),
         "arrival_gate_single": bool(request.get("arrival_gate_single", False)),
+        **({"mask_share": True} if request.get("mask_share") else {}),
+        **({"mask_share_path_px": float(request["mask_share_path_px"])}
+           if request.get("mask_share_path_px") else {}),
+        **({"bc_preset": str(request["bc_preset"])} if request.get("bc_preset") else {}),
+        **({"mask_share_additive": True} if request.get("mask_share_additive") else {}),
+        **({"mask_top_k": int(request["mask_top_k"])} if request.get("mask_top_k") else {}),
+        **({"trace_batch_jobs": int(request["trace_batch_jobs"])}
+           if "trace_batch_jobs" in request else {}),
+        **({"probe_terminate": bool(request["probe_terminate"])}
+           if request.get("probe_terminate") is not None else {}),
         "pair_path_check": bool(request.get("pair_path_check", False)),
     }
 
 
 def validate_request(request: dict, policy_mask_input=None) -> None:
     """Reject known checkpoint mask contracts the photo route cannot provide."""
+    if not 1 <= int(request.get("trace_batch_jobs", 1)) <= 16:
+        raise ValueError("trace_batch_jobs 须为 1–16")
+    top_k = int(request.get("mask_top_k", 0))
+    if not 0 <= top_k <= 8 or (top_k and not request.get("mask_share")):
+        raise ValueError("mask_top_k 须为 0–8，非零时需要 mask_share")
+    if float(request.get("mask_share_path_px", 12.0)) <= 0:
+        raise ValueError("mask_share_path_px 须为正数")
+    if request.get("mask_share_additive") and not request.get("mask_share"):
+        raise ValueError("mask_share_additive 需要 mask_share")
     if policy_mask_input is not None and policy_mask_input not in ("none", "instance"):
         raise ValueError(f"照片 BC 路线不支持掩膜契约 {policy_mask_input}")
     if policy_mask_input == "instance" and not request.get("identity_seg_model"):
@@ -133,6 +214,9 @@ def result(selected: list[dict], endpoints: list[dict], attempts=()):
             "detail": item.get("detail") or {},
             "reverse_detail": item.get("reverse_detail") or {},
         })
+        for key in ("mask_search_stage", "mask_donor", "search_masks"):
+            if key in item:
+                traces[-1][key] = item[key]
         used.update((start, end))
     unpaired = [endpoint for index, endpoint in enumerate(endpoints) if index not in used]
     failed = []
@@ -204,6 +288,7 @@ def run(image, endpoints, request: dict, device: str, pitch=None, *,
     from bc.tracking import ControllerParams, run_image
     from bc.model import load_policy
 
+    request = resolve_request(request)
     if len(endpoints) < 2:
         return [], list(endpoints), [], [], 1.0, options(request, CROP_SIZE)
     path = request["policy_model"]
@@ -217,10 +302,26 @@ def run(image, endpoints, request: dict, device: str, pitch=None, *,
         cached = (policy, bins)
         model_cache[path] = cached
     policy, bins = cached
+    settings = options(request, CROP_SIZE)
+    if settings["path_head"] and getattr(policy, "path_head", None) is None:
+        from bc.future_path import FUTURE_PATH_VERSION, FuturePathHead
+        import torch
+        payload = torch.load(path, map_location="cpu", weights_only=True).get("future_path")
+        if payload is None or payload.get("version") != FUTURE_PATH_VERSION:
+            raise ValueError("path_head 需要 train bc --future-path 产出的检查点")
+        horizon = int(payload["horizon"])
+        settings["path_steps"] = min(settings["path_steps"], horizon)
+        if settings["hybrid_steps"]:
+            if not 2 <= settings["hybrid_steps"] <= horizon:
+                raise ValueError(f"hybrid_steps 必须介于 2 和检查点 horizon {horizon} 之间")
+        head = FuturePathHead(policy.action.in_features, horizon)
+        head.load_state_dict(payload["state_dict"])
+        policy.path_head = head.to(device).eval()
     work, work_endpoints, scale = working_frame(image, endpoints, pitch)
     rgb = cv2.cvtColor(work, cv2.COLOR_BGR2RGB)
-    settings = options(request, CROP_SIZE)
     identity = None
+    mask_candidates = None
+    validate_request(request, policy_mask_input)
     if policy.input_channels > 5 and not request.get("identity_seg_model"):
         raise ValueError("六通道策略需要线身份分割模型（identity_seg_model）")
     supplied = "instance" if policy.input_channels > 5 else "none"
@@ -239,6 +340,10 @@ def run(image, endpoints, request: dict, device: str, pitch=None, *,
         work_height, work_width = work.shape[:2]
         radius = float(min(max(float(request.get("radius", 25)), 5), 120))
         assignment = str(request.get("identity_assignment") or "greedy")
+        if settings.get("mask_top_k"):
+            masks = [np.ascontiguousarray(np.asarray(mask, dtype=bool), dtype=np.uint8) * 255
+                     for mask in masks]
+            mask_candidates = (work_endpoints, masks, radius)
         mapper = identity_mapper or identity_map
         identity, unassigned = mapper(
             work_endpoints, masks, work_width, work_height, radius,
@@ -261,6 +366,11 @@ def run(image, endpoints, request: dict, device: str, pitch=None, *,
         arrival_angle=settings["arrival_angle"],
         details=details,
         identity_map=identity,
+        mask_share=settings.get("mask_share", False),
+        mask_candidates=mask_candidates, mask_top_k=settings.get("mask_top_k", 0),
+        mask_share_path_px=settings.get("mask_share_path_px", 12.0),
+        mask_share_additive=settings.get("mask_share_additive", False),
+        batch_jobs=settings.get("trace_batch_jobs", 1),
         jump_refinement=settings["jump_refinement"],
         branch_lookahead=settings["branch_lookahead"],
         params=ControllerParams(
@@ -274,9 +384,20 @@ def run(image, endpoints, request: dict, device: str, pitch=None, *,
             jump_guard=settings["jump_guard"],
             arrival_gate_single=settings["arrival_gate_single"],
             pair_path_check=settings["pair_path_check"],
+            jump=settings["jump"],
+            terminate=settings["terminate"],
+            probe_terminate=settings.get("probe_terminate"),
+            path_steps=(settings["path_steps"]
+                        if settings["path_head"] and not settings["hybrid_steps"] else 0),
+            arrival_check_all_waypoints=settings["arrival_check_all_waypoints"],
+            hybrid_steps=settings["hybrid_steps"],
+            hybrid_heading_once=settings.get("hybrid_heading_once", True),
+            hybrid_arrival_final_only=settings["hybrid_arrival_final_only"],
         ),
     )
     settings["pair_path_rejected"] = int(details.get("pair_path_rejected", 0))
+    if "mask_share" in details:
+        settings["mask_share_stats"] = details["mask_share"]
     attempts = details.get("attempts") or []
     if scale != 1.0:
         for item in selected:
@@ -336,6 +457,9 @@ def infer_pairs(image, endpoints, request: dict, *, context: dict) -> dict:
 def wire_fields(trace: dict) -> dict:
     """Serialize BC trace metadata attached to a paired wire."""
     exported = trace_export(trace.get("detail"), trace["path"])
+    for key in ("mask_search_stage", "mask_donor", "search_masks"):
+        if key in trace:
+            exported[key] = trace[key]
     exported["pair_score"] = round(float(trace["score"]), 4)
     exported["path_distance_px"] = round(float(trace["distance"]), 1)
     fields = {"trace_points": len(trace["path"]), "trace": exported}

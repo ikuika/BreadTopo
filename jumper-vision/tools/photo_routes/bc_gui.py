@@ -1,7 +1,14 @@
 """BC controls, model validation and trace drawing for the photo GUI."""
 
+import json
+from importlib.util import find_spec
+
 import cv2
 import numpy as np
+
+_DEVELOPMENT_PRESET_MODELS = {}
+if find_spec(f"{__package__}.bc_development") is not None:
+    from .bc_development import PRESET_MODELS as _DEVELOPMENT_PRESET_MODELS
 
 
 def validate_models(request, allowed, *, require_identity):
@@ -160,7 +167,38 @@ MODEL_FIELDS = r"""
 """
 
 CONTROLLER_SCRIPT = r"""
+function bcPresetValue() {
+  if (document.body.classList.contains("public-mode")) return "";
+  const el = $("bcPreset");
+  return el ? el.value : "";
+}
+function bcSelectRun(selectId, runId) {
+  const el = $(selectId);
+  if (!el) return false;
+  const option = [...el.options].find((item) => item.dataset.runId === runId);
+  if (!option) return false;
+  el.value = option.value;
+  return true;
+}
+const BC_PRESET_MODELS = __DEVELOPMENT_PRESET_MODELS__;
+function bcHasAdditivePreset() {
+  return bcPresetValue() === "path-mask-recovery";
+}
+function applyBcPresetModels() {
+  if (!bcHasAdditivePreset()) return;
+  for (const [selectId, runId] of Object.entries(BC_PRESET_MODELS)) {
+    const found = bcSelectRun(selectId, runId);
+    if (selectId === "policyModel" && !found) {
+      setStatus("未找到开发预设所需的策略权重；请用 --policy 追加后重启", "err");
+    }
+  }
+}
+window.addEventListener("mv:models-loaded", applyBcPresetModels);
+document.addEventListener("change", (event) => {
+  if (event.target && event.target.id === "bcPreset") applyBcPresetModels();
+});
 function bcControllerPayload() {
+  const preset = bcPresetValue();
   return {
     threshold: parseFloat($("threshold").value),
     single_threshold: parseFloat($("singleThreshold").value),
@@ -179,9 +217,10 @@ function bcControllerPayload() {
     jump_guard: $("jumpGuard").checked,
     jump_refinement: $("jumpRefinement").value,
     probe_rescue: $("probeRescue").checked,
+    ...(preset ? {bc_preset: preset} : {}),
   };
 }
-"""
+""".replace("__DEVELOPMENT_PRESET_MODELS__", json.dumps(_DEVELOPMENT_PRESET_MODELS))
 
 CONTROLLER_PANEL = r"""
       <div class="subview hidden" id="viewBc">
@@ -190,6 +229,16 @@ CONTROLLER_PANEL = r"""
           <span>BC 追踪参数</span>
         </div>
         <div class="subview-body">
+            <style>.public-mode #bcPresetField{display:none}</style>
+            <div class="field" id="bcPresetField">
+              <div class="field-top">
+                <label for="bcPreset">开发预设<i class="info" tabindex="0" data-tip="使用路径预测续追；已有配对保留，只对空闲端点尝试共享掩膜反向补配。">i</i></label>
+              </div>
+              <div class="sel"><select id="bcPreset">
+                <option value="">默认（动作头）</option>
+                <option value="path-mask-recovery">路径预测与掩膜补配</option>
+              </select></div>
+            </div>
             <div class="field">
               <div class="field-top">
                 <label for="threshold">双向配对门限<i class="info" tabindex="0" data-tip="分别从两个端点沿线路追踪。只有两个方向都追到同一根线，且得分都达到此门限，才接受这组配对。门限越高，筛选越严格。">i</i></label>

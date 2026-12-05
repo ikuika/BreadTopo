@@ -1,5 +1,5 @@
 {
-  "content_sha256": "ead51cadf8ada5d7d24536397564f4de7493130e00fcf152af504ffb72073162",
+  "content_sha256": "f8d3e356245ae988f96dea5800f96008c6f48f9fde5706e7a40c35df91ff595b",
   "files": [
     {
       "path": "LICENSE",
@@ -73,7 +73,7 @@
     },
     {
       "path": "configs/public-model-catalog.json",
-      "sha256": "37d5eafd50f4d4d9a5c6d974150b29eb08a39a34cd1876cc3be94752db609354",
+      "sha256": "c1b7211f22608a90a21285da2a673f26710aa70877bee085014c6eff6163b68f",
       "source": "configs/public-model-catalog.json"
     },
     {
@@ -95,6 +95,11 @@
       "path": "jumper-vision/tools/bc/colors.py",
       "sha256": "312c111b8b7c7cc91b8e6e3712c389ea186adb72f1f493a92d20fcf1b7f6ede4",
       "source": "jumper-vision/tools/bc/colors.py"
+    },
+    {
+      "path": "jumper-vision/tools/bc/future_path.py",
+      "sha256": "afb288346e0aac66654512063230a85b8acd62f2cb8b066a29d42050df3e5128",
+      "source": "jumper-vision/tools/bc/future_path.py"
     },
     {
       "path": "jumper-vision/tools/bc/geometry.py",
@@ -122,8 +127,13 @@
       "source": "jumper-vision/tools/bc/rl_policy.py"
     },
     {
+      "path": "jumper-vision/tools/bc/stage2_score.py",
+      "sha256": "f8269013345a73db3cb178f59c2d9045cea681361e48c9226472b41ae5fb409c",
+      "source": "jumper-vision/tools/bc/stage2_score.py"
+    },
+    {
       "path": "jumper-vision/tools/bc/tracking.py",
-      "sha256": "036d2adb544403c73639ff87510852ce7bfbc7532d0944d243101599c5ab3015",
+      "sha256": "1e35c9315a1f59f1c15ad9f75d8e55bca4d570516ab14814068ceabc63d2bdc3",
       "source": "jumper-vision/tools/bc/tracking.py"
     },
     {
@@ -148,12 +158,12 @@
     },
     {
       "path": "jumper-vision/tools/photo_gui.py",
-      "sha256": "2f5af1dc7605d18e472052656a0d518f52823a65220d7be64aebb5d2078b1531",
+      "sha256": "990d9c8699d87141be1a623ea565f6347648a788821dfe2adf82831ec815a9d8",
       "source": "jumper-vision/tools/photo_gui.py"
     },
     {
       "path": "jumper-vision/tools/photo_pipeline.py",
-      "sha256": "ac334f52b04b97b81ec33107d1fc920639e320305e1219b4db4d3eb7207db4bf",
+      "sha256": "c65c6377e5eb1c995fe57da76f172892e34ee77dc34e458f5224b3833377fce7",
       "source": "jumper-vision/tools/photo_pipeline.py"
     },
     {
@@ -163,12 +173,12 @@
     },
     {
       "path": "jumper-vision/tools/photo_routes/bc.py",
-      "sha256": "6429cdf23163e40eee7296f791d36c176589b8c5b601b581cbaeb088ed51e578",
+      "sha256": "551caacef0a344335b007cad6597fda10ec35ba467785d7cc220ed9811d03a18",
       "source": "jumper-vision/tools/photo_routes/bc.py"
     },
     {
       "path": "jumper-vision/tools/photo_routes/bc_gui.py",
-      "sha256": "b864f83bcf95a5a22103ef86f8ea899cc3ca41f9da102ef3e343209bf7368702",
+      "sha256": "3df372b6a4446324f42c1795b4aa46aff928507e0d7e16c4ed41643d1f25935e",
       "source": "jumper-vision/tools/photo_routes/bc_gui.py"
     },
     {
@@ -188,7 +198,7 @@
     },
     {
       "path": "jumper-vision/tools/photo_routes/i18n.py",
-      "sha256": "9a6f84a7f69cd989f0edda8582cec2b4a95ef094abfb2a8f0dd474964ab71333",
+      "sha256": "018455c2d282e346d0d1715347f60efd60cd01e7a05439a2d58028e3f5901dcd",
       "source": "jumper-vision/tools/photo_routes/i18n.py"
     },
     {
@@ -198,7 +208,7 @@
     },
     {
       "path": "jumper-vision/tools/public_models.py",
-      "sha256": "ba327db7a3c6478ed9532107b2295f4ee459f78d7f99880ec65049736fa3dc4b",
+      "sha256": "e3dffbb3398a3ed9aa148058020b7588c374e09f0ffe31aca7a2b37d7f08ec38",
       "source": "jumper-vision/tools/public_models.py"
     },
     {
@@ -208,7 +218,7 @@
     },
     {
       "path": "jumper-vision/tools/vision/endpoints.py",
-      "sha256": "c8a21fbc71dfbfac5c0b22234233970a4aa1d409e5757910f2b87d0ecf882540",
+      "sha256": "638a0ec739d3907c7bb194d81fc6008c19e76f84483cfc78a560e3a4d830f86e",
       "source": "jumper-vision/tools/vision/endpoints.py"
     },
     {
@@ -218,7 +228,7 @@
     },
     {
       "path": "jumper-vision/tools/vision/mask_pairing.py",
-      "sha256": "dcf1f026c815880cfbe1fa8094b03058afd6c65c863cef0c13f29dd01b740f98",
+      "sha256": "53a23de9e71401e6f1961bc70ab065deca8a71d19f2a037c361ee87bb98954d1",
       "source": "jumper-vision/tools/vision/mask_pairing.py"
     },
     {
@@ -228,7 +238,7 @@
     },
     {
       "path": "configs/public-training-readme.md",
-      "sha256": "abf915c81a7ea70d016f79d9cfdfee1e40c857f7db7b9416a1f6dbec36d0e636",
+      "sha256": "9d323d8f8744027f6c2d88cffc88381cf6ab901d99d29e6f2a4266f0f701cef5",
       "source": "configs/public-training-readme.md"
     },
     {
@@ -258,12 +268,12 @@
     },
     {
       "path": "image-modeling/breadboard/build.py",
-      "sha256": "180b3e604f99c10abad157400f3ae3ef46068ecebc2180349eedca9de430cee2",
+      "sha256": "36dd3f9bcda3f2f83967d20667878649905fc6f8563e6592ee83338585c0c50e",
       "source": "image-modeling/breadboard/build.py"
     },
     {
       "path": "image-modeling/breadboard/geometry.py",
-      "sha256": "31576505ccb25b336b0db9659c47556235f3341c391f2e941afa3b4064a703d2",
+      "sha256": "089964d57f96b1f1bd032f7520d6448391bea6864620d9edc1c94aec8e9d94f0",
       "source": "image-modeling/breadboard/geometry.py"
     },
     {
@@ -278,12 +288,12 @@
     },
     {
       "path": "image-modeling/breadboard/materials.py",
-      "sha256": "46aa90d1fe46bf93690ba2c72889f5b594ec5302588538af6007ed114f734aac",
+      "sha256": "35a585c7c07edcce871049894a76b5e7e0e542fd5532bafd26ca4c91bbb91ebe",
       "source": "image-modeling/breadboard/materials.py"
     },
     {
       "path": "image-modeling/breadboard/params.py",
-      "sha256": "e4c8a94c5cd3d2cdf6e33fb4f90f2c48523ae7e748bcd471216b84d840151c1b",
+      "sha256": "3b88e39cc814a05e9b78c7aa6fa3028b60e3a8259d3b96e570086302d2d4cefa",
       "source": "image-modeling/breadboard/params.py"
     },
     {
@@ -313,17 +323,17 @@
     },
     {
       "path": "image-modeling/jumper/geometry.py",
-      "sha256": "61a8b419f5f580081934da38f3cc22d3ff36cc09971053630e5ab14c53dd50a9",
+      "sha256": "1537d90ba3f4002be9d330f1d3045bc2567417cad9e8cb9a7f59b56f419aab5c",
       "source": "image-modeling/jumper/geometry.py"
     },
     {
       "path": "image-modeling/jumper/render.py",
-      "sha256": "78a5d343c56df8dc49388f8cd1bb4e18da006584a5703554c6f72951bbe2c4bf",
+      "sha256": "a5407675aa3e7559ed629f95825ee556eff89166236b966b16a2c771d075dcb1",
       "source": "image-modeling/jumper/render.py"
     },
     {
       "path": "image-modeling/jumper/routing.py",
-      "sha256": "93993b05532b3bbaf10935d8124566b3edc2a9c78eb31b48bfa19ab764bd9412",
+      "sha256": "4247d452ab1ff670d567124207734b8ef03ccac3c8e9cd33c6e3ae8aa3bfc320",
       "source": "image-modeling/jumper/routing.py"
     },
     {
@@ -333,7 +343,7 @@
     },
     {
       "path": "jumper-vision/tools/bc/dataset.py",
-      "sha256": "f818d7199005de84558d5ee127f877075f320b3ac5274e25476d3c0d38c4379d",
+      "sha256": "65a4b535c0ce881dabc5d98bb6ed075a3c42411f8b39ad2307072fd945cb699e",
       "source": "jumper-vision/tools/bc/dataset.py"
     },
     {
@@ -343,12 +353,12 @@
     },
     {
       "path": "jumper-vision/tools/bc/index_splits.py",
-      "sha256": "b4419250d785c72ba6d02556a18cec809e5fb59e7e635033005c4f99208cd022",
+      "sha256": "5057d00db17f4290f3d6672121675f4c3b992a8fb26ad3d8657c99a0e8bc620f",
       "source": "jumper-vision/tools/bc/index_splits.py"
     },
     {
       "path": "jumper-vision/tools/bc/train.py",
-      "sha256": "9d8767e84c6a09f1c462dae089b42e48697b418e0cf5e706fea362d955721b28",
+      "sha256": "4afebe6d053c9b92476df6e7ae66d5bd49a91ed0bd70cd7905b072d085c07c64",
       "source": "jumper-vision/tools/bc/train.py"
     },
     {
@@ -403,7 +413,7 @@
     },
     {
       "path": "mvctl/cli.py",
-      "sha256": "0c72fadf7d616851f4cdb75e185f2e19b605a6ee4db71a23e8c3dc692db0581c",
+      "sha256": "ee3ae3759e323f6f8eaae81661e6926afda0f5466591189b3701267c082402bd",
       "source": "mvctl/cli.py"
     },
     {
@@ -417,36 +427,49 @@
       "source": "mvctl/execution.py"
     },
     {
+      "path": "mvctl/handoff.py",
+      "sha256": "673b613339097309df001e5e29905ee04d92f138d23f96f870b34d7f37282b7c",
+      "source": "mvctl/handoff.py"
+    },
+    {
       "path": "mvctl/model_catalog.py",
-      "sha256": "a5714203558735fc01c0fe83dcb5712d43be02f833fa1c564ed9fbbf38e878ee",
+      "sha256": "02449b62b66e9958e44cb83e34b683448325e4be5e689d4805dfbcab806c9578",
       "source": "mvctl/model_catalog.py"
     },
     {
       "path": "mvctl/registry.py",
-      "sha256": "7fe9a0f67f6a46ab9dd87328d6cea03a958cc6ea84a0585a7e2b3467ed95b9d8",
+      "sha256": "6cbc4c3b6fa6b3ce259208e02c3622b7473ad4a6da96ec246a48ea3f90a5c569",
       "source": "mvctl/registry.py"
     },
     {
       "path": "README.md",
-      "sha256": "9348e02c0e9fd591e78434a8f30ecdf81fc4d4f9adb8631d42a227bef9001a3d",
+      "sha256": "79e039c15a0ba11443259e9e67ad731fd60365620dd997a2357b80e654120e0a",
       "source": "configs/public-inference-readme.md"
     },
     {
       "path": "README.zh-CN.md",
-      "sha256": "823246a9f82bd4acf914c60933641a16fd83c3141bf358bb2cd8e9590322059a",
+      "sha256": "22c8b5ecf7326d9b402b5f894561d23aadc531ba656c46ef218aadd675edb0d8",
       "source": "configs/public-inference-readme-zh-CN.md"
     },
     {
       "path": "TRAINING.md",
-      "sha256": "abf915c81a7ea70d016f79d9cfdfee1e40c857f7db7b9416a1f6dbec36d0e636",
+      "sha256": "9d323d8f8744027f6c2d88cffc88381cf6ab901d99d29e6f2a4266f0f701cef5",
       "source": "configs/public-training-readme.md"
     }
   ],
-  "model_ids": [],
+  "model_ids": [
+    "jumper-seg-b1-v1",
+    "jumper-pose-v1",
+    "jumper-trace-policy-2.0"
+  ],
   "profile": "combined",
-  "release_version": null,
-  "roles": [],
+  "release_version": "0.2.0",
+  "roles": [
+    "seg",
+    "pose",
+    "policy"
+  ],
   "schema_version": 2,
   "source_dirty": false,
-  "source_revision": "99ba3f7afc183b1fd904d03b572856524fe62747"
+  "source_revision": "e65b2d8409d3aa0e694f12294058437a07942e2c"
 }

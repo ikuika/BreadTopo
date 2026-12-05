@@ -19,6 +19,12 @@ ARC = tuple(
 )
 
 
+def eligible_wire_lengths(span_mm, stock_lengths_mm, *, max_slack_ratio=None):
+    """筛出可尝试的名义线长。实际弧长、曲率和碰撞由走线求解器验证。"""
+    upper = math.inf if max_slack_ratio is None else span_mm * max_slack_ratio
+    return [length for length in stock_lengths_mm if span_mm + 6 < length < upper]
+
+
 def _sub(a, b):
     return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
 

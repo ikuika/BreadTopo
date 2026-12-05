@@ -525,6 +525,9 @@ def recognize(image, request: dict, *, default_device: str = "cpu",
     if route not in ROUTES:
         raise ValueError("未知识别路线")
     route_adapter = inference_adapter(route)
+    resolve_request = getattr(route_adapter, "resolve_request", None)
+    if callable(resolve_request):
+        request = resolve_request(request)
     validate_request = getattr(route_adapter, "validate_request", None)
     if callable(validate_request):
         validate_request(request, policy_mask_input)
@@ -635,6 +638,10 @@ def recognize(image, request: dict, *, default_device: str = "cpu",
     unpaired: list = []
     route_instances: list[dict] = []
     hole_tolerance = float(min(max(float(request.get("hole_tolerance", 0.5)), 0.1), 5.0))
+    hole_conflict_policy = request.get("hole_conflict_policy", "legacy")
+    if hole_conflict_policy not in ("legacy", "review", "prefer-pose"):
+        raise ValueError("hole_conflict_policy 须为 legacy、review 或 prefer-pose")
+
     if route_adapter is not None and hasattr(route_adapter, "infer_instances"):
         route_instances, device, route_warnings = route_adapter.infer_instances(
             work_image, board, request, device, conf=conf, imgsz=imgsz,
@@ -645,6 +652,7 @@ def recognize(image, request: dict, *, default_device: str = "cpu",
         options = SimpleNamespace(
             use_keypoints=True, keypoint_ratio=1.0, hole_tolerance=0.5,
             hole_pitch_fallback=12.0, keypoint_tolerance=1.0, prefer_keypoint=True,
+            hole_conflict_policy=hole_conflict_policy,
         )
         holes = board["holes"] if board else []
         pitches = block_pitches(holes) if holes else {}
@@ -703,14 +711,21 @@ def recognize(image, request: dict, *, default_device: str = "cpu",
             warnings.append(
                 f"线缆出口对称点补孔号 {len(recovered)} 个：{names}；请核对。"
             )
-        if conflicts:
+        unresolved = [item for item in conflicts if item.get("hole") is None]
+        resolved = [item for item in conflicts if item.get("hole") is not None]
+        if unresolved:
+            candidates = "、".join(
+                f"{item['hole_candidate']} / {item['hole_conflict']}"
+                for item in unresolved[:6]
+            )
+            warnings.append(f"孔号冲突待复核 {len(unresolved)} 个：{candidates}。")
+        if resolved:
             pairs = "、".join(
-                f"{item.get('hole')} / {item.get('hole_conflict')}"
-                for item in conflicts[:6]
+                f"{item['hole']} / {item['hole_conflict']}" for item in resolved[:6]
             )
-            warnings.append(
-                f"孔号与线缆出口对称点冲突 {len(conflicts)} 个：{pairs}；已采用离孔心更近的估计。"
-            )
+            detail = ("采用通过质量门的位姿结果" if hole_conflict_policy == "prefer-pose"
+                      else "请核对所选孔号")
+            warnings.append(f"孔号与线缆出口对称点冲突 {len(resolved)} 个：{pairs}；{detail}。")
 
         pitch = float(np.median(list(pitches.values()))) if pitches else None
         route_context = {
@@ -820,6 +835,7 @@ def recognize(image, request: dict, *, default_device: str = "cpu",
             "seg_iou": seg_iou_value,
             "endpoint_hole_limit": endpoint_hole_limit,
             "hole_tolerance": hole_tolerance,
+            **({"hole_conflict_policy": hole_conflict_policy} if hole_conflict_policy != "legacy" else {}),
             "imgsz": imgsz,
             "radius": radius,
             "flip": flip,

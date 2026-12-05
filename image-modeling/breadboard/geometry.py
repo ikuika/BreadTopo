@@ -170,6 +170,80 @@ def _square_hole(verts, faces, cx, cy, mouth, bore, top_z, countersink, floor_z)
     faces.append((last + 0, last + 1, last + 2, last + 3))
 
 
+def funnel_hole_cutter(name, holes, mouth, bore, floor_z, entry_depth, *, throat):
+    """生成带圆滑方形唇边、斜壁与深部方孔的封闭布尔刀具。单位为米。"""
+    vertices, faces = [], []
+    for cx, cy, top_z in holes:
+        throat_z = top_z - entry_depth
+        relief_z = throat_z - 0.00012
+        if not floor_z < relief_z < throat_z < top_z or not (0 < throat < mouth and 0 < bore < mouth):
+            raise ValueError("漏斗孔须在板面与孔底之间收窄，并在导入口下方接回孔身")
+        rings = [(floor_z, bore, 0.0), (relief_z, bore, 0.0), (throat_z, throat, 0.0)]
+        rings.extend((throat_z + z * entry_depth, throat + (mouth - throat) * s, s)
+                     for z, s in ((0.14, 0.04), (0.58, 0.42), (0.88, 0.78), (1.0, 1.0)))
+        rings.append((top_z + 0.002, mouth, 1.0))
+        first = len(vertices)
+        for z, width, fraction in rings:
+            half = width / 2
+            inset = min(0.000012 + 0.000048 * fraction, half / 3)
+            inner = half - inset
+            contour = ((-inner, -half), (inner, -half), (half, -inner), (half, inner),
+                       (inner, half), (-inner, half), (-half, inner), (-half, -inner))
+            vertices.extend((cx + x, cy + y, z) for x, y in contour)
+        faces.append(tuple(range(first + 7, first - 1, -1)))
+        for start in range(first, len(vertices) - 8, 8):
+            for index in range(8):
+                following = (index + 1) % 8
+                faces.append((start + index, start + following, start + 8 + following, start + 8 + index))
+        faces.append(tuple(range(len(vertices) - 8, len(vertices))))
+    return _mesh_object(name, vertices, faces)
+
+
+def socket_contacts(name, mouths, bore, countersink, floor_z):
+    """在孔壁内生成两片有厚度的弯折夹片。坐标沿用板壳的米制孔位。"""
+    thickness = 0.000030
+    throat = 0.000385  # 为带安装偏转的 0.64 mm 方针保留插入净空。
+    flare = bore / 2 - thickness - 0.000025
+    if bore < 0.00092:
+        raise ValueError("金属夹片需要至少 0.92 mm 的方孔内径")
+    verts, faces = [], []
+    for index, (cx, cy, top_z, along_rail) in enumerate(mouths):
+        lip_z = top_z - countersink - (0.00009 + index % 7 * 0.000015)
+        height = min(0.00135, lip_z - floor_z - 0.00010)
+        if height < 0.00060:
+            raise ValueError("金属夹片需要在倒角以下留出至少 0.70 mm 深的孔腔")
+        half_width = bore * (0.25 + index % 5 * 0.015)
+        offset = bore * ((index % 11) - 5) * 0.006
+        lip_offset = bore * ((index % 9) - 4) * 0.018
+        profile = (
+            (0.00, 0.60, 0.88),
+            (0.36, 0.00, 1.00),
+            (0.72, 0.08, 1.00),
+            (0.94, 0.24, 0.89),
+            (1.00, 1.00, 0.57),
+        )
+        for side in (-1, 1):
+            first = len(verts)
+            for lift, bend, width_scale in profile:
+                inner = throat + bend * (flare - throat)
+                low, high = sorted((side * inner, side * (inner + thickness)))
+                z = lip_z + (lift - 1) * height
+                center = offset + side * lip_offset * lift
+                width = half_width * width_scale
+                near, far = center - width, center + width
+                for radial, tangent in ((low, near), (high, near), (high, far), (low, far)):
+                    x, y = (-tangent, radial) if along_rail else (radial, tangent)
+                    verts.append((cx + x, cy + y, z))
+            faces.append((first + 3, first + 2, first + 1, first))
+            for start in range(first, len(verts) - 4, 4):
+                for corner in range(4):
+                    next_corner = (corner + 1) % 4
+                    faces.append((start + corner, start + next_corner,
+                                  start + next_corner + 4, start + corner + 4))
+            faces.append(tuple(range(len(verts) - 4, len(verts))))
+    return _mesh_object(name, verts, faces)
+
+
 def rim_sleeves(name, holes, bore, rim_mm, inset=0.00002):
     """孔口白塑料内衬：每孔四片朝内的开口方管，高 rim_mm。
 

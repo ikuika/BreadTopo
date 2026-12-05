@@ -273,7 +273,8 @@ def public_release_errors(registry_dir: Path, runs: dict, catalog: ModelCatalog,
         repo_root / "configs/public-source-profiles.json", "public source profiles", errors)
     public_catalog = _load_optional_config(
         repo_root / "configs/public-model-catalog.json", "public model catalog", errors)
-    target_repositories: dict[str, str] = {}
+    target_repositories: dict[str, tuple[str | None, str]] = {}
+    model_versions: dict[tuple[str, str], str] = {}
     plan_status = plan.get("plan_status")
     planned_datasets = plan.get("datasets")
     models = plan.get("models")
@@ -292,8 +293,8 @@ def public_release_errors(registry_dir: Path, runs: dict, catalog: ModelCatalog,
                 if target_repo_id in target_repositories:
                     errors.append(
                         f"public release plan: {target_repo_id} is shared by "
-                        f"{target_repositories[target_repo_id]} and dataset {dataset_id}")
-                target_repositories[target_repo_id] = f"dataset {dataset_id}"
+                        f"{target_repositories[target_repo_id][1]} and dataset {dataset_id}")
+                target_repositories.setdefault(target_repo_id, (None, f"dataset {dataset_id}"))
             if entry.get("publication_status") == "published":
                 _validate_huggingface_pin(
                     entry.get("huggingface"), f"dataset {dataset_id}", errors,
@@ -317,14 +318,23 @@ def public_release_errors(registry_dir: Path, runs: dict, catalog: ModelCatalog,
         _validate_source_release(model, model_id, f"model {model_id}", errors, source_profiles)
         target_repo_id = model.get("target_repo_id")
         _validate_huggingface_target(target_repo_id, f"model {model_id}", errors)
+        task, run_id, dataset_id = model.get("task"), model.get("run_id"), model.get("dataset_id")
         if isinstance(target_repo_id, str):
-            if target_repo_id in target_repositories:
+            previous_task, previous_label = target_repositories.setdefault(
+                target_repo_id, (task if isinstance(task, str) else None, f"model {model_id}"),
+            )
+            if previous_task is None or previous_task != task:
                 errors.append(
                     f"public release plan: {target_repo_id} is shared by "
-                    f"{target_repositories[target_repo_id]} and model {model_id}")
-            target_repositories[target_repo_id] = f"model {model_id}"
-
-        task, run_id, dataset_id = model.get("task"), model.get("run_id"), model.get("dataset_id")
+                    f"{previous_label} and model {model_id}")
+            elif isinstance(version := model.get("release_version"), str):
+                key = (target_repo_id, version)
+                if key in model_versions:
+                    errors.append(
+                        f"public release plan: {target_repo_id} release {version} is shared by "
+                        f"model {model_versions[key]} and model {model_id}")
+                else:
+                    model_versions[key] = model_id
         run = runs.get(run_id) if isinstance(run_id, str) else None
         if (not isinstance(task, str) or task not in catalog.tasks
                 or model.get("model_api_version") != SUPPORTED_MODEL_APIS.get(task)
@@ -342,6 +352,17 @@ def public_release_errors(registry_dir: Path, runs: dict, catalog: ModelCatalog,
                          if item.get("role") == role and item.get("sha256")]
             if role not in MODEL_CHECKPOINT_ROLES or not artifacts:
                 errors.append(f"public release plan: {model_id} has no hashed checkpoint role {role!r}")
+            policy = model.get("inference_policy")
+            if policy is not None and (
+                task != BC_TASK or not isinstance(policy, dict)
+                or policy.get("mask_input") != catalog.bc_masks.get(run_id)
+                or not isinstance(policy.get("display_name"), str)
+                or not policy["display_name"].strip()
+                or ("bc_preset" in policy and (
+                    not isinstance(policy["bc_preset"], str) or not policy["bc_preset"].strip()))
+                or policy.get("sha256") not in {item["sha256"] for item in artifacts}
+            ):
+                errors.append(f"public release plan: {model_id} inference policy conflicts with the run")
             if model.get("publication_status") == "published":
                 pin = model.get("huggingface")
                 _validate_huggingface_pin(
@@ -363,8 +384,17 @@ def public_release_errors(registry_dir: Path, runs: dict, catalog: ModelCatalog,
 
     if source_profiles is not None:
         _validate_source_profile_index(source_profiles, by_id, errors)
+    public_models = {}
+    for model_id, model in by_id.items():
+        public_id = model.get("public_model_id", model_id)
+        if not isinstance(public_id, str) or not re.fullmatch(r"[a-z0-9]+(?:[-.][a-z0-9]+)*", public_id):
+            errors.append(f"public release plan: {model_id} has an invalid public_model_id")
+        elif public_id in public_models:
+            errors.append(f"public release plan: duplicate public model ID {public_id}")
+        else:
+            public_models[public_id] = model
     if public_catalog is not None:
-        _validate_public_catalog(public_catalog, by_id, errors)
+        _validate_public_catalog(public_catalog, public_models, errors)
 
     for model_id, model in by_id.items():
         dependencies = model.get("auxiliary_model_ids")
@@ -452,7 +482,7 @@ def _validate_source_release(model: dict, model_id: str, label: str, errors: lis
     if not isinstance(entry, dict):
         errors.append(f"public release plan: {label} is missing from the source profile config")
         return
-    config_version = source_profiles.get("release_version")
+    config_version = entry.get("release_version", source_profiles.get("release_version"))
     if version != config_version:
         errors.append(
             f"public release plan: {label} source version does not match "
@@ -486,6 +516,9 @@ def _validate_source_profile_index(config: dict, by_id: dict[str, dict],
         if not isinstance(entry, dict):
             errors.append(f"{label} must be an object")
             continue
+        model_version = entry.get("release_version", version)
+        if not isinstance(model_version, str) or not SOURCE_VERSION_PATTERN.fullmatch(model_version):
+            errors.append(f"{label} release_version must be MAJOR.MINOR.PATCH")
         roles = entry.get("roles")
         if (not isinstance(roles, list) or len(roles) != 1
                 or roles[0] not in SOURCE_ROLE_BY_TASK.values()):
@@ -548,6 +581,11 @@ def _validate_public_catalog(catalog: dict, by_id: dict[str, dict], errors: list
             errors.append(f"{label} sha256 is not pinned in the release plan")
         elif entry.get("filename") != pinned_files[sha]:
             errors.append(f"{label} filename does not match the pinned weight path")
+        policy = model.get("inference_policy")
+        if isinstance(policy, dict) and any(
+            entry.get(key) != policy.get(key) for key in ("bc_preset", "mask_input", "sha256")
+        ):
+            errors.append(f"{label} inference settings do not match the release plan")
     dependencies = catalog.get("route_dependencies")
     if not isinstance(dependencies, dict):
         errors.append("public model catalog: route_dependencies must be an object")

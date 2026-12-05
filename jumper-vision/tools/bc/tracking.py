@@ -5,15 +5,16 @@ from __future__ import annotations
 import math
 import os
 from collections import Counter, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from time import perf_counter
 
 import cv2
 import numpy as np
 import torch
 
 from .colors import rgb_chroma
-from .geometry import (CROP_SIZE, crop_matrix, direction_vector, hint_map, rotate_image,
-                       rotate_region, transform_points)
+from .geometry import (CROP_SIZE, crop_matrix, direction_bin, direction_vector, hint_map,
+                       rotate_image, rotate_region, transform_points)
 from .jump_refinement import landing_candidates, mask_has_gap, mask_supports
 from .mbest_branch import SCORE_WEIGHT, branch_bonus
 from .model import RecurrentTracePolicy, TracePolicy
@@ -73,6 +74,25 @@ class ControllerParams:
     branch_junctions: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
     mbest_wide_gate: bool = False
     walk_residual: bool = False
+    path_steps: int = 0
+    # jump 动作单步最大长度（px）。训练标签可能长于部署可执行范围，默认截断到 64。
+    jump_max_px: float = 64.0
+    # 路径模式：除末 waypoint 外，对 1..path_steps-1 的中间 waypoint 也做到达检查。
+    # 轨迹几何与落点不变（仍每前向落一个点），只有停止判定加密。
+    arrival_check_all_waypoints: bool = False
+    # Hybrid-N：一次前向落 N 个点。第 1 点由动作头决定，第 2..N 点取路径头
+    # waypoint[1..N-1] 的绝对落点；jump 仍走动作头模式的跳跃机制。
+    hybrid_steps: int = 0
+    # Hybrid 的朝向在前向末按净位移更新一次（与一次前向一次决策同频，是默认口径）。
+    # 置 False 是消融：每个落点各更新一次朝向，一个前向更新 N 次。
+    hybrid_heading_once: bool = True
+    # Hybrid：只在组的最后一个落点判到达（与 WP-3 同频），前面两点只落点不停。
+    hybrid_arrival_final_only: bool = False
+    # None = 按模式默认：动作头模式两者开启，路径头模式两者关闭。
+    jump: bool | None = None
+    terminate: bool | None = None
+    # 只覆盖探针阶段的 terminate；None 表示沿用 terminate。续追仍由 terminate 控制。
+    probe_terminate: bool | None = None
 
     def resolve(self) -> "ControllerParams":
         values = ControllerParams(
@@ -107,6 +127,16 @@ class ControllerParams:
             branch_junctions=self.branch_junctions,
             mbest_wide_gate=self.mbest_wide_gate,
             walk_residual=self.walk_residual,
+            path_steps=int(self.path_steps),
+            jump_max_px=float(self.jump_max_px),
+            arrival_check_all_waypoints=bool(self.arrival_check_all_waypoints),
+            hybrid_steps=int(self.hybrid_steps),
+            hybrid_heading_once=bool(self.hybrid_heading_once),
+            hybrid_arrival_final_only=bool(self.hybrid_arrival_final_only),
+            jump=None if self.jump is None else bool(self.jump),
+            terminate=None if self.terminate is None else bool(self.terminate),
+            probe_terminate=(None if self.probe_terminate is None
+                             else bool(self.probe_terminate)),
         )
         if not 0.0 <= values.heading_smooth <= 1.0:
             raise ValueError("heading_smooth 必须介于 0 和 1")
@@ -131,6 +161,14 @@ class ControllerParams:
             raise ValueError("identity_bridge_px 必须介于 1 和 64")
         if not 0.0 <= values.arrival_identity_px <= 32.0:
             raise ValueError("arrival_identity_px 必须介于 0 和 32")
+        if values.path_steps < 0:
+            raise ValueError("path_steps 不能为负")
+        if not 1.0 <= values.jump_max_px <= 512.0:
+            raise ValueError("jump_max_px 必须介于 1 和 512")
+        if values.hybrid_steps < 0:
+            raise ValueError("hybrid_steps 不能为负")
+        if values.hybrid_steps and values.path_steps:
+            raise ValueError("hybrid_steps 与 path_steps 不能同时启用")
         return values
 
 
@@ -162,10 +200,32 @@ def _state(image: np.ndarray, position: np.ndarray, heading: np.ndarray,
     return np.concatenate(channels, axis=0)
 
 
+def _action_embedding(model, tensor: torch.Tensor,
+                      embedding: torch.Tensor | None = None) -> torch.Tensor:
+    """动作/gap 头的特征来源；存在 action_encoder 时用独立的原始 encoder。"""
+    encoder = getattr(model, "action_encoder", None)
+    if encoder is not None:
+        return encoder.encode(tensor)
+    return model.encode(tensor) if embedding is None else embedding
+
+
+def _action_output(model, tensor: torch.Tensor,
+                   embedding: torch.Tensor | None = None):
+    """动作/gap 输出；action_policy 存在时整条动作分支（encoder+头）都用它。"""
+    policy = getattr(model, "action_policy", None)
+    if policy is not None:
+        return policy(tensor)
+    encoder = getattr(model, "action_encoder", None)
+    if encoder is not None:
+        return model.predict(encoder.encode(tensor))
+    # 轻量测试桩只实现 __call__；无覆盖时保持原调用方式。
+    return model(tensor) if embedding is None else model.predict(embedding)
+
+
 def _act(model: TracePolicy, batch: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     tensor = torch.from_numpy(batch).to(next(model.parameters()).device)
     with torch.no_grad():
-        logits, gap = model(tensor)
+        logits, gap = _action_output(model, tensor)
     probabilities = torch.softmax(logits.float(), 1).cpu().numpy()
     return probabilities, gap.float().cpu().numpy() * CROP_SIZE
 
@@ -173,12 +233,27 @@ def _act(model: TracePolicy, batch: np.ndarray) -> tuple[np.ndarray, np.ndarray]
 @torch.no_grad()
 def _act_with_walk_residual(model: TracePolicy, batch: np.ndarray, bins: int):
     tensor = torch.from_numpy(batch).to(next(model.parameters()).device)
-    embedding = model.encode(tensor)
+    embedding = _action_embedding(model, tensor)
     logits, gap = model.predict(embedding)
     sin, cos = model.walk_residual(embedding).float().unbind(dim=1)
     angle = torch.atan2(sin, cos).clamp(-math.pi / bins, math.pi / bins)
     return (logits.float().softmax(1).cpu().numpy(), gap.float().cpu().numpy() * CROP_SIZE,
             angle.cpu().numpy())
+
+
+def _act_with_path_head(model, path_head, batch):
+    """动作头概率只用于打分；路径头给出本次要走的 waypoint。"""
+    tensor = torch.from_numpy(batch).to(next(model.parameters()).device)
+    with torch.no_grad():
+        embedding = model.encode(tensor)
+        path_policy = getattr(model, "path_policy", None)
+        if path_policy is None:
+            prediction = path_head(embedding)
+        else:
+            prediction = path_policy.path_head(path_policy.encode(tensor))
+        logits, gap = _action_output(model, tensor, embedding)
+    return (logits.float().softmax(1).cpu().numpy(), gap.float().cpu().numpy() * CROP_SIZE,
+            prediction.float().cpu().numpy())
 
 
 def _full_q_batch(model, batch, recent):
@@ -235,11 +310,12 @@ def _advance(position: np.ndarray, heading: np.ndarray, action: int, gap: float,
              bins: int, step_px: float = STEP_PX,
              params: "ControllerParams | None" = None, *,
              walk_residual: float = 0.0) -> tuple[np.ndarray, np.ndarray]:
+    settings = (params or ControllerParams()).resolve()
     if action == bins:
-        length = float(np.clip(gap, step_px, 64.0))
+        length = float(np.clip(gap, step_px, settings.jump_max_px))
         return position + heading * length, heading
     vector = direction_vector(action, heading, bins, walk_residual)
-    smooth = (params or ControllerParams()).resolve().heading_smooth
+    smooth = settings.heading_smooth
     blended = smooth * heading + (1.0 - smooth) * vector
     return position + vector * step_px, _unit(blended)
 
@@ -444,6 +520,198 @@ def _reverse_confirm(model: TracePolicy, image: np.ndarray, departure: np.ndarra
     return None
 
 
+def _step_with_path_head(trace, prediction, path_steps, bins, size, settings, probabilities,
+                         exits, exclude, arrival, arrival_axes, min_arrival_cos,
+                         audit, width, height, gap=None, step_px=STEP_PX):
+    """落到路径头的第 path_steps 个 waypoint；动作头概率只用于给这一步打分。
+
+    gap 不为 None 时改按动作头的 jump 落点走一步：沿当前朝向跳，长度取自 gap 回归头，
+    朝向不变、运动缓冲区清空（与动作头模式的 jump 一致）。
+    """
+    step = min(path_steps, prediction.shape[0]) - 1
+    previous = trace["position"]
+    if gap is not None:
+        action = bins
+        target, heading = _advance(previous, trace["heading"], bins, gap, bins,
+                                   step_px, params=settings)
+    else:
+        matrix = crop_matrix(previous, trace["heading"], size)
+        inverse = cv2.invertAffineTransform(matrix)
+        crop_point = prediction[step] * (size / 2.0) + size / 2.0
+        target = inverse[:, :2] @ crop_point + inverse[:, 2]
+        if settings.arrival_check_all_waypoints and step > 0:
+            # 落点仍是末 waypoint，只在组内每个中间 waypoint 处补一次到达判定：
+            # 命中就把该点作为轨迹终点停下，几何、步数与朝向更新口径不变。
+            anchor = np.asarray(previous, dtype=np.float32)
+            tail = list(trace.get("motion", ()))
+            for inner in range(step):
+                crop_inner = prediction[inner] * (size / 2.0) + size / 2.0
+                probe = np.asarray(inverse[:, :2] @ crop_inner + inverse[:, 2], dtype=np.float32)
+                vector_inner = probe - anchor
+                length_inner = float(np.linalg.norm(vector_inner))
+                if length_inner <= 1e-6:
+                    continue
+                tail = (tail + [vector_inner])[-3:]
+                passed, rejected_after = _near_exits(
+                    probe, exits, exclude, arrival, arrival_axes, tail, min_arrival_cos,
+                    gate_single=settings.arrival_gate_single)
+                passed, identity_blocked = _filter_identity_arrivals(
+                    passed, exits, trace["identity"], settings.arrival_identity_px)
+                if identity_blocked:
+                    rejected_after = True
+                if audit and rejected_after:
+                    trace["rejected_steps"] += 1
+                if not passed:
+                    anchor = probe
+                    continue
+                action_inner = direction_bin(vector_inner / length_inner, trace["heading"], bins)
+                score_inner = float(np.log(probabilities[action_inner] + 1e-9))
+                trace["score"] += score_inner
+                trace["steps"] += 1
+                if audit:
+                    trace["actions"].append(action_inner)
+                    trace["headings"].append(trace["heading"].tolist())
+                    trace["step_scores"].append(score_inner)
+                    trace["stop"] = "arrival"
+                distance, partner = min(passed)
+                trace.update(done=True, partner=int(partner), distance=float(distance),
+                             position=probe)
+                trace["path"].append(trace["position"].copy())
+                return
+        vector = target - previous
+        length = float(np.linalg.norm(vector))
+        direction = vector / length if length > 1e-6 else trace["heading"]
+        action = direction_bin(direction, trace["heading"], bins)
+        heading = _unit(settings.heading_smooth * trace["heading"]
+                        + (1.0 - settings.heading_smooth) * direction)
+    step_score = float(np.log(probabilities[action] + 1e-9))
+    trace["score"] += step_score
+    trace["steps"] += 1
+    if audit:
+        trace["actions"].append(action)
+        trace["headings"].append(trace["heading"].tolist())
+        trace["step_scores"].append(step_score)
+    trace["position"] = np.asarray(target, dtype=np.float32)
+    trace["heading"] = heading
+    trace["path"].append(trace["position"].copy())
+    if arrival_axes is not None:
+        motion = trace["motion"]
+        if gap is not None:
+            motion.clear()
+        else:
+            motion.append(trace["position"] - previous)
+            del motion[:-3]
+    passed, rejected_after = _near_exits(trace["position"], exits, exclude, arrival,
+                                         arrival_axes, trace.get("motion", ()), min_arrival_cos,
+                                         gate_single=settings.arrival_gate_single)
+    passed, identity_blocked = _filter_identity_arrivals(
+        passed, exits, trace["identity"], settings.arrival_identity_px)
+    if identity_blocked:
+        rejected_after = True
+    if audit and rejected_after:
+        trace["rejected_steps"] += 1
+    if passed:
+        distance, partner = min(passed)
+        trace.update(done=True, partner=int(partner), distance=float(distance))
+        if audit:
+            trace["stop"] = "arrival"
+        return
+    if not (0 <= trace["position"][0] < width and 0 <= trace["position"][1] < height):
+        trace["done"] = True
+        if audit:
+            trace["stop"] = "out_of_frame"
+
+
+def _step_hybrid(trace, action, prediction, hybrid_steps, bins, size, settings, probabilities,
+                 exits, exclude, arrival, arrival_axes, min_arrival_cos,
+                 audit, width, height, max_steps, step_px=STEP_PX):
+    """Hybrid-N：一次前向落 N 个点，全部来自同一份预测，不重新前向。
+
+    第 1 点按动作头的方向桶走一步（与动作头模式同一条推进规则）；第 2..N 点取路径头
+    waypoint[1..N-1] 在这次前向的 crop 坐标系下的绝对落点。三个点各自做几何到达与出画
+    检测，任一落点命中即停止——路径模式一步跨 24px 会越过出口，这里逐点判定。
+    步数按落点计，与动作头模式同口径；达到 max_steps 即按 step_limit 停下。
+
+    朝向默认在前向末按净位移更新一次（hybrid_heading_once=True），与"一次前向一次决策"
+    同频；置 False 是消融，改为每个落点各更新一次朝向。
+    """
+    matrix = crop_matrix(trace["position"], trace["heading"], size)
+    inverse = cv2.invertAffineTransform(matrix)
+    horizon = prediction.shape[0]
+    start = np.asarray(trace["position"], dtype=np.float32)
+    start_heading = trace["heading"]
+    for index in range(hybrid_steps):
+        if trace["steps"] >= max_steps:
+            trace["done"] = True
+            if audit:
+                trace["stop"] = "step_limit"
+            return
+        origin = trace["position"]
+        if index == 0:
+            target, heading = _advance(origin, trace["heading"], action, 0.0, bins,
+                                       step_px, params=settings)
+            scored = action
+        else:
+            step = min(index, horizon - 1)
+            crop_point = prediction[step] * (size / 2.0) + size / 2.0
+            target = inverse[:, :2] @ crop_point + inverse[:, 2]
+            vector = np.asarray(target, dtype=np.float32) - origin
+            length = float(np.linalg.norm(vector))
+            direction = vector / length if length > 1e-6 else trace["heading"]
+            scored = direction_bin(direction, trace["heading"], bins)
+            heading = _unit(settings.heading_smooth * trace["heading"]
+                            + (1.0 - settings.heading_smooth) * direction)
+        step_score = float(np.log(probabilities[scored] + 1e-9))
+        trace["score"] += step_score
+        trace["steps"] += 1
+        if audit:
+            trace["actions"].append(scored)
+            trace["headings"].append(trace["heading"].tolist())
+            trace["step_scores"].append(step_score)
+        trace["position"] = np.asarray(target, dtype=np.float32)
+        if not settings.hybrid_heading_once:
+            trace["heading"] = heading
+        trace["path"].append(trace["position"].copy())
+        if arrival_axes is not None:
+            motion = trace["motion"]
+            motion.append(trace["position"] - origin)
+            del motion[:-3]
+        if settings.hybrid_arrival_final_only and index < hybrid_steps - 1:
+            # 到达只判组末落点：保留三点落点，但停止判定与 WP-3 同频（每 24px 一次）。
+            passed = []
+        else:
+            passed, rejected_after = _near_exits(
+                trace["position"], exits, exclude, arrival, arrival_axes,
+                trace.get("motion", ()), min_arrival_cos,
+                gate_single=settings.arrival_gate_single)
+            passed, identity_blocked = _filter_identity_arrivals(
+                passed, exits, trace["identity"], settings.arrival_identity_px)
+            if identity_blocked:
+                rejected_after = True
+                if audit:
+                    trace["arrival_identity_blocks"] = (
+                        trace.get("arrival_identity_blocks", 0) + 1)
+            if audit and rejected_after:
+                trace["rejected_steps"] += 1
+        if passed:
+            distance, partner = min(passed)
+            trace.update(done=True, partner=int(partner), distance=float(distance))
+            if audit:
+                trace["stop"] = "arrival"
+            return
+        if not (0 <= trace["position"][0] < width and 0 <= trace["position"][1] < height):
+            trace["done"] = True
+            if audit:
+                trace["stop"] = "out_of_frame"
+            return
+    if settings.hybrid_heading_once:
+        net = trace["position"] - start
+        length = float(np.linalg.norm(net))
+        if length > 1e-6:
+            trace["heading"] = _unit(settings.heading_smooth * start_heading
+                                     + (1.0 - settings.heading_smooth) * (net / length))
+
+
 def trace(model: TracePolicy, image: np.ndarray,
           seeds: list[tuple[np.ndarray, np.ndarray] | dict],
           candidates: list[tuple[float, float]], bins: int, exits: np.ndarray,
@@ -454,16 +722,40 @@ def trace(model: TracePolicy, image: np.ndarray,
           identity: np.ndarray | None = None,
           jump_refinement: str = "off", use_recovery_q: bool = False,
           action_selector=None, full_action_selector=None,
-          params: "ControllerParams | None" = None) -> list[dict]:
+          params: "ControllerParams | None" = None, *,
+          seed_contexts=None, path_steps: int = 0, hybrid_steps: int = 0) -> list[dict]:
     """并行推进多条轨迹。
 
     seed 可以是 (起点, 初始朝向)，也可以是上一段追踪的结果字典——后者从它的终点续接，
     位置、朝向、路径、累计分数和 GRU 记忆都会带过来。exclude 里的端点不算落点。
     identity 是本次追踪目标线的全图掩膜；seed 字典自带身份时以 seed 为准。
     jump_refinement 只提议修改 jump 落点，普通步和终止沿用策略输出。
+    path_steps>0 时改由 model.path_head 决定落点：每次决策落到第 path_steps 个 waypoint，
+    探针与打分仍用动作头概率。jump/terminate 由 ControllerParams.jump/terminate 控制：
+    None 时动作头模式开启、路径头模式关闭；显式打开时仍由动作头的 argmax 触发。
+    hybrid_steps>0 时一次前向落 N 个点：第 1 点按动作头方向桶走一步，第 2..N 点取路径头
+    waypoint[1..N-1] 的绝对落点；jump 仍走动作头模式的跳跃机制（含落点修正与掩膜门控），
+    默认开启；terminate 默认关闭，只靠几何到达与出画/步数上限结束。
     """
     settings = (params or ControllerParams()).resolve()
+    hybrid_steps = int(hybrid_steps)
+    if hybrid_steps and path_steps:
+        raise ValueError("hybrid_steps 与 path_steps 不能同时启用")
+    path_head = getattr(model, "path_head", None) if (path_steps or hybrid_steps) else None
+    if (path_steps or hybrid_steps) and path_head is None:
+        raise ValueError("路径头步进需要模型带 path_head（train bc --future-path 的检查点）")
+    if path_head is not None and (settings.walk_residual or use_recovery_q
+                                  or action_selector is not None
+                                  or full_action_selector is not None):
+        raise ValueError("路径头步进不能与桶内残差或 RL 动作选择同时启用")
+    use_jump = (settings.jump if settings.jump is not None
+                else (path_head is None or bool(settings.hybrid_steps)))
+    use_terminate = (settings.terminate if settings.terminate is not None
+                     else (path_head is None and not settings.hybrid_steps))
     height, width = image.shape[:2]
+    contexts = seed_contexts if seed_contexts is not None else [(candidates, exclude)] * len(seeds)
+    if len(contexts) != len(seeds):
+        raise ValueError("each trace seed requires its own endpoint context")
     traces = []
     memories = []
     recurrent = isinstance(model, RecurrentTracePolicy)
@@ -537,10 +829,11 @@ def trace(model: TracePolicy, image: np.ndarray,
         if not active:
             break
         batch = np.stack([_state(image, traces[index]["position"], traces[index]["heading"],
-                                 traces[index]["path"], candidates, size,
+                                 traces[index]["path"], contexts[index][0], size,
                                  identity=traces[index].get("identity")) for index in active])
         chosen_actions = None
         residuals = None
+        path_predictions = None
         if recurrent:
             tensor = torch.from_numpy(batch).to(next(model.parameters()).device)
             with torch.no_grad():
@@ -560,12 +853,15 @@ def trace(model: TracePolicy, image: np.ndarray,
             probabilities, gaps, chosen_actions = _full_q_batch(model, batch, recent_q_batches)
         elif settings.walk_residual:
             probabilities, gaps, residuals = _act_with_walk_residual(model, batch, bins)
+        elif path_head is not None:
+            probabilities, gaps, path_predictions = _act_with_path_head(model, path_head, batch)
         else:
             probabilities, gaps = _act(model, batch)
             if full_action_selector is not None:
                 chosen_actions = full_action_selector(active, batch)
         for row, index in enumerate(active):
             trace = traces[index]
+            candidates, exclude = contexts[index]
             action = int(probabilities[row].argmax())
             walk_residual = float(residuals[row]) if residuals is not None else 0.0
             if chosen_actions is not None:
@@ -573,6 +869,56 @@ def trace(model: TracePolicy, image: np.ndarray,
                 if use_recovery_q and audit and chosen != action:
                     trace["q_changed_steps"].append(trace["steps"])
                 action = chosen
+            if action == bins and not use_jump:
+                # 消融：关掉 jump 时按方向桶里概率最高的一步继续走线。
+                action = int(probabilities[row, :bins].argmax())
+            elif action == bins + 1 and not use_terminate:
+                action = int(probabilities[row, :bins].argmax())
+            if hybrid_steps and path_predictions is not None and action < bins:
+                # Hybrid：普通移动时一次前向落 N 个点；jump 落到下面的动作头跳跃分支。
+                _step_hybrid(trace, action, path_predictions[row], hybrid_steps, bins, size,
+                             settings, probabilities[row], exits, exclude, arrival,
+                             arrival_axes, min_arrival_cos, audit, width, height,
+                             max_steps, step_px=step_px)
+                continue
+            if path_predictions is not None and not hybrid_steps:
+                if action == bins + 1:
+                    nearby, rejected = _near_exits(
+                        trace["position"], exits, exclude, arrival,
+                        arrival_axes, trace.get("motion", ()), min_arrival_cos,
+                        gate_single=settings.arrival_gate_single)
+                    nearby, identity_blocked = _filter_identity_arrivals(
+                        nearby, exits, trace["identity"], settings.arrival_identity_px)
+                    if identity_blocked:
+                        rejected = True
+                        if audit:
+                            trace["arrival_identity_blocks"] = (
+                                trace.get("arrival_identity_blocks", 0) + 1)
+                    if not nearby and (settings.terminate_guard or rejected):
+                        action = int(probabilities[row, :bins].argmax())
+                    else:
+                        step_score = float(np.log(probabilities[row][action] + 1e-9))
+                        trace["score"] += step_score
+                        trace["steps"] += 1
+                        if audit:
+                            trace["actions"].append(action)
+                            trace["headings"].append(trace["heading"].tolist())
+                            trace["step_scores"].append(step_score)
+                        trace["done"] = True
+                        if audit:
+                            trace["stop"] = "terminate"
+                        if nearby:
+                            trace["partner"] = int(min(nearby)[1])
+                            trace["distance"] = float(min(nearby)[0])
+                            if audit:
+                                trace["stop"] = "terminate_at_exit"
+                        continue
+                _step_with_path_head(trace, path_predictions[row], path_steps, bins, size,
+                                     settings, probabilities[row], exits, exclude, arrival,
+                                     arrival_axes, min_arrival_cos, audit, width, height,
+                                     gap=gaps[row] if action == bins else None,
+                                     step_px=step_px)
+                continue
             if (branch_lookahead and action < bins and len(trace["path"]) >= 7
                     and max_steps - step >= BRANCH_LOOKAHEAD_STEPS
                     and len(trace["branch_checks"]) < BRANCH_LOOKAHEAD_LIMIT
@@ -729,13 +1075,68 @@ def trace(model: TracePolicy, image: np.ndarray,
     return traces
 
 
-def _probe_headings(model: TracePolicy, image: np.ndarray, start: np.ndarray,
-                    candidates: list[tuple[float, float]], bins: int, exits: np.ndarray,
+class _Rollout:
+    def __init__(self, phase, seeds, candidates, *, exclude, identity, **options):
+        self.phase = phase
+        self.seeds = seeds
+        self.candidates = candidates
+        self.exclude = exclude
+        self.identity = identity
+        self.options = options
+
+
+def _drive_rollouts(model, image, bins, exits, jobs, batch_jobs=1):
+    """Advance jobs through probe, optional probe resume, and continuation."""
+    def execute(requests):
+        if len(requests) == 1:
+            job = requests[0]
+            return trace(model, image, job.seeds, job.candidates, bins, exits,
+                         exclude=job.exclude, identity=job.identity, **job.options)
+        seeds, contexts = [], []
+        for job in requests:
+            for seed in job.seeds:
+                if isinstance(seed, dict):
+                    seeds.append(seed)
+                else:
+                    start, heading = seed
+                    seeds.append(dict(position=start, heading=heading, path=[start],
+                                      score=0.0, steps=0, identity=job.identity))
+                contexts.append((job.candidates, job.exclude))
+        return trace(model, image, seeds, [], bins, exits, seed_contexts=contexts,
+                     **requests[0].options)
+
+    if batch_jobs < 1:
+        raise ValueError("batch_jobs must be positive")
+    results = []
+    for base in range(0, len(jobs), batch_jobs):
+        pending = [(index, job, None) for index, job in enumerate(jobs[base:base + batch_jobs], base)]
+        while pending:
+            grouped = {}
+            for index, job, value in pending:
+                try:
+                    request = job.send(value)
+                except StopIteration as done:
+                    results.append((index, done.value))
+                else:
+                    grouped.setdefault(request.phase, []).append((index, job, request))
+            pending = []
+            for group in grouped.values():
+                completed = execute([request for _, _, request in group])
+                offset = 0
+                for index, job, request in group:
+                    end = offset + len(request.seeds)
+                    pending.append((index, job, completed[offset:end]))
+                    offset = end
+    return [value for _, value in sorted(results)]
+
+
+def _probe_rollout(image: np.ndarray, start: np.ndarray,
+                   candidates: list[tuple[float, float]],
                     exclude: frozenset[int] = frozenset(), steps: int = 6,
                     audit: list | None = None, angles_deg: np.ndarray | None = None,
                     identity: np.ndarray | None = None,
                     params: "ControllerParams | None" = None,
-                    axis_seed: np.ndarray | None = None) -> list[dict]:
+                    axis_seed: np.ndarray | None = None):
     """多个初始朝向各走几步打分；提前 terminate 视为失败。
 
     只按平均 log 概率排序会被"立刻终止"刷分（1 步就终止的均值比走 50 步高），
@@ -748,6 +1149,9 @@ def _probe_headings(model: TracePolicy, image: np.ndarray, start: np.ndarray,
     终点继续走，而不是回到起点重来——GRU 的隐状态和已走路径都不会丢。
     """
     settings = (params or ControllerParams()).resolve()
+    probe_settings = settings
+    if settings.probe_terminate is not None:
+        probe_settings = replace(settings, terminate=settings.probe_terminate)
     angles = np.radians(np.arange(settings.probe_count) * (360.0 / settings.probe_count)
                         if angles_deg is None else angles_deg)
     seeds = [(start, np.array([math.cos(angle), math.sin(angle)])) for angle in angles]
@@ -771,9 +1175,9 @@ def _probe_headings(model: TracePolicy, image: np.ndarray, start: np.ndarray,
     if coarse_steps:
         # 先全体走粗筛步数，再把短名单从各自终点续追到完整步数；路径、累计分数和
         # GRU 记忆都由 seed 字典带过去，选中轨迹与全量探针逐点一致。
-        traces = trace(model, image, seeds, candidates, bins, exits,
+        traces = yield _Rollout("probe", seeds, candidates,
                        max_steps=coarse_steps, exclude=exclude, audit=audit is not None,
-                       step_px=settings.probe_step, identity=identity, params=settings)
+                       step_px=settings.probe_step, identity=identity, params=probe_settings)
         coarse_order = sorted(range(len(traces)), key=lambda index: -score(traces[index]))
         if axis_index is not None:
             chosen = [axis_index] + [index for index in coarse_order
@@ -782,10 +1186,10 @@ def _probe_headings(model: TracePolicy, image: np.ndarray, start: np.ndarray,
             chosen = coarse_order[:settings.probe_shortlist]
         resume = [index for index in chosen if not traces[index]["done"]]
         if resume:
-            continued = trace(model, image, [traces[index] for index in resume],
-                              candidates, bins, exits, max_steps=steps - coarse_steps,
+            continued = yield _Rollout("probe_resume", [traces[index] for index in resume],
+                              candidates, max_steps=steps - coarse_steps,
                               exclude=exclude, audit=audit is not None,
-                              step_px=settings.probe_step, identity=identity, params=settings)
+                              step_px=settings.probe_step, identity=identity, params=probe_settings)
             for index, item in zip(resume, continued):
                 traces[index] = item
         order = sorted(chosen, key=lambda index: -score(traces[index]))
@@ -794,9 +1198,9 @@ def _probe_headings(model: TracePolicy, image: np.ndarray, start: np.ndarray,
             order.insert(0, axis_index)
         order += [index for index in coarse_order if index not in chosen]
     else:
-        traces = trace(model, image, seeds, candidates, bins, exits,
+        traces = yield _Rollout("probe", seeds, candidates,
                        max_steps=steps, exclude=exclude, audit=audit is not None,
-                       step_px=settings.probe_step, identity=identity, params=settings)
+                       step_px=settings.probe_step, identity=identity, params=probe_settings)
         order = sorted(range(len(traces)), key=lambda index: -score(traces[index]))
         if axis_index is not None:
             order.remove(axis_index)
@@ -807,6 +1211,18 @@ def _probe_headings(model: TracePolicy, image: np.ndarray, start: np.ndarray,
                       "axis": index == axis_index, "trace": item}
                      for index, item in zip(order, ranked))
     return ranked
+
+def _probe_headings(model: TracePolicy, image: np.ndarray, start: np.ndarray,
+                    candidates: list[tuple[float, float]], bins: int, exits: np.ndarray,
+                    exclude: frozenset[int] = frozenset(), steps: int = 6,
+                    audit: list | None = None, angles_deg: np.ndarray | None = None,
+                    identity: np.ndarray | None = None,
+                    params: "ControllerParams | None" = None,
+                    axis_seed: np.ndarray | None = None) -> list[dict]:
+    rollout = _probe_rollout(image, start, candidates, exclude=exclude, steps=steps,
+                             audit=audit, angles_deg=angles_deg, identity=identity,
+                             params=params, axis_seed=axis_seed)
+    return _drive_rollouts(model, image, bins, exits, [rollout])[0]
 
 
 def _trace_detail(trace_result: dict) -> dict:
@@ -828,12 +1244,40 @@ def collect_directed(image: np.ndarray, endpoints: list[dict], model: TracePolic
                      arrival_angle: float | None = None,
                      continue_probes: bool = True, *,
                      probe_offset: int = 0,
+                     batch_jobs: int = 1,
+                     start_indices: frozenset[int] | None = None,
                      occupied: frozenset[int] = frozenset(),
                      branch_lookahead: bool = False,
                      identity_map: dict[int, np.ndarray] | None = None,
                      jump_refinement: str = "off",
                      params: "ControllerParams | None" = None,
                      ) -> dict[tuple[int, int], dict]:
+    unknown_identity = np.zeros(image.shape[:2], dtype=np.uint8)
+    indices = [index for index in range(len(endpoints))
+               if index not in occupied and (start_indices is None or index in start_indices)]
+    jobs = [(index, None if identity_map is None else identity_map.get(index, unknown_identity))
+            for index in indices]
+    outcomes = _collect_jobs(
+        image, endpoints, model, bins, size, arrival, max_steps, hypotheses, jobs,
+        audit=audit is not None, box_prior=box_prior, arrival_angle=arrival_angle,
+        continue_probes=continue_probes, probe_offset=probe_offset, occupied=occupied,
+        branch_lookahead=branch_lookahead, jump_refinement=jump_refinement,
+        params=params, batch_jobs=batch_jobs,
+    )
+    best = {}
+    if audit is not None:
+        by_index = {index: detail for index, (_, detail) in zip(indices, outcomes)}
+        audit.extend(by_index.get(index, {"probes": [], "traces": []})
+                     for index in range(len(endpoints)))
+    for directed, _ in outcomes:
+        best.update(directed)
+    return best
+
+
+def _collect_jobs(image, endpoints, model, bins, size, arrival, max_steps, hypotheses, jobs, *,
+                  audit=False, box_prior=False, arrival_angle=None, continue_probes=True,
+                  probe_offset=0, occupied=frozenset(), branch_lookahead=False,
+                  jump_refinement="off", params=None, batch_jobs=1):
     settings = (params or ControllerParams()).resolve()
     if probe_offset < 0 or hypotheses < 1 or probe_offset + hypotheses > settings.probe_count:
         raise ValueError(f"续追的探针排名必须介于 1 和 {settings.probe_count} 之间")
@@ -843,18 +1287,11 @@ def collect_directed(image: np.ndarray, endpoints: list[dict], model: TracePolic
     if arrival_angle is not None and endpoints:
         axes = np.asarray([np.asarray(endpoint["box"]).reshape(2, 2).mean(axis=0)
                            for endpoint in endpoints]) - exits
-    # 没有真值线身份的端点（未匹配的检测）用零掩膜，等价于"身份未知"。
-    unknown_identity = np.zeros(image.shape[:2], dtype=np.uint8)
-    best: dict[tuple[int, int], dict] = {}
-    for index, endpoint in enumerate(endpoints):
-        if index in occupied:
-            if audit is not None:
-                audit.append({"probes": [], "traces": []})
-            continue
-        identity = None if identity_map is None else identity_map.get(index, unknown_identity)
+    def plan(index, identity):
+        endpoint = endpoints[index]
         others = [tuple(exit) for other, exit in enumerate(exits) if other != index]
         start = exits[index]
-        trials = [] if audit is not None else None
+        trials = [] if audit else None
         axis = None
         if (box_prior or settings.probe_axis) and "box" in endpoint:
             axis = start - np.asarray(endpoint["box"]).reshape(2, 2).mean(axis=0)
@@ -865,26 +1302,26 @@ def collect_directed(image: np.ndarray, endpoints: list[dict], model: TracePolic
             angle = math.degrees(math.atan2(axis[1], axis[0]))
             angles = angle + np.array([0, -22.5, 22.5, -45, 45, -90, 90, 180])
         axis_seed = _unit(axis) if settings.probe_axis and axis is not None else None
-        ranked = _probe_headings(model, image, start, others, bins, exits,
+        ranked = yield from _probe_rollout(image, start, others,
                                  exclude=frozenset([index]), audit=trials,
                                  steps=settings.probe_steps,
                                  angles_deg=angles, identity=identity, params=settings,
-                                 axis_seed=axis_seed)[probe_offset:probe_offset + hypotheses]
+                                 axis_seed=axis_seed)
+        ranked = ranked[probe_offset:probe_offset + hypotheses]
         # 探针就是选定朝向后先走的几步：从探针终点续接，而不是回起点重来。
         # 探针已终止（落点/出画）时仍从起点重来，保持旧的兜底行为。
         # continue_probes=False 用于和旧实现做同权重 A/B。
         seeds = [item if continue_probes and not item["done"] else (start, item["seed_heading"])
                  for item in ranked]
-        traces = trace(model, image, seeds, others, bins,
-                       exits, size=size, arrival=arrival, max_steps=max_steps,
-                       exclude=frozenset([index]), audit=audit is not None, arrival_axes=axes,
+        traces = yield _Rollout("continue", seeds, others, size=size, arrival=arrival, max_steps=max_steps,
+                       exclude=frozenset([index]), audit=audit, arrival_axes=axes,
                        min_arrival_cos=math.cos(math.radians(arrival_angle)) if axes is not None else 0,
                        branch_lookahead=branch_lookahead, identity=identity,
                        jump_refinement=jump_refinement,
                        use_recovery_q=hasattr(model, "recovery_q") or hasattr(model, "continuation_q"),
-                       params=settings)
-        if audit is not None:
-            audit.append({"probes": trials, "traces": traces})
+                       params=settings, path_steps=settings.path_steps,
+                       hybrid_steps=settings.hybrid_steps)
+        best = {}
         for trace_result in traces:
             partner = trace_result["partner"]
             if partner is None or partner == index or partner in occupied:
@@ -896,7 +1333,10 @@ def collect_directed(image: np.ndarray, endpoints: list[dict], model: TracePolic
                              "distance": trace_result["distance"],
                              "path": trace_result["path"],
                              "detail": _trace_detail(trace_result)}
-    return best
+        return best, {"probes": trials, "traces": traces} if audit else None
+
+    return _drive_rollouts(model, image, bins, exits,
+                           [plan(index, identity) for index, identity in jobs], batch_jobs)
 
 
 def select_pairs(directed: dict[tuple[int, int], dict], threshold: float,
@@ -914,11 +1354,12 @@ def select_pairs(directed: dict[tuple[int, int], dict], threshold: float,
     return selected
 
 
-def _paths_agree(forward: list[np.ndarray], backward: list[np.ndarray]) -> bool:
+def _paths_agree(forward: list[np.ndarray], backward: list[np.ndarray],
+                 limit: float = PROBE_RESCUE_DISTANCE) -> bool:
     """双向各有至少约九成的轨迹点离另一方向足够近。"""
     offsets = np.asarray(forward)[:, None] - np.asarray(backward)[None, :]
     squared = np.sum(offsets ** 2, axis=-1)
-    limit = PROBE_RESCUE_DISTANCE ** 2
+    limit = limit ** 2
     return (np.quantile(squared.min(axis=0), 0.9) <= limit
             and np.quantile(squared.min(axis=1), 0.9) <= limit)
 
@@ -936,6 +1377,206 @@ def prune_disagreeing_pairs(directed: dict[tuple[int, int], dict]) -> int:
         directed.pop(loser, None)
         dropped += 1
     return dropped
+
+
+def share_mask_pairs(image, endpoints, model, bins, size, arrival, max_steps,
+                     threshold, hypotheses, directed, identity_map, *,
+                     arrival_angle=None, continue_probes=True, branch_lookahead=False,
+                     jump_refinement="off", params=None, mask_candidates=None, mask_top_k=0,
+                     batch_jobs=1, stage_audit=None, stage2_rows=None,
+                     stage2_scorer=None, stage2_threshold=0.5,
+                     path_agree_px=PROBE_RESCUE_DISTANCE, additive=False,
+                     base_pairs=None):
+    """Lock credible default pairs, then verify one-way edges using the donor mask.
+
+    ``additive`` keeps the normal reciprocal selection as the base and only adds
+    mask-shared pairs on free endpoints; it never replaces a base pair. Callers
+    may pass the already selected ``base_pairs`` so the shared pass runs after
+    probe rescue and one-way recovery.
+    """
+    def candidate(forward, backward, stage):
+        if backward is None or min(forward["score"], backward["score"]) < threshold:
+            return None
+        if not _paths_agree(forward["path"], backward["path"], path_agree_px):
+            return None
+        return dict(forward, score=min(forward["score"], backward["score"]),
+                    reverse_path=backward["path"], reverse_detail=backward["detail"],
+                    mask_search_stage=stage)
+
+    defaults = {}
+    degrees = Counter()
+    if additive:
+        locked = [dict(pair, mask_search_stage="default")
+                  for pair in (base_pairs if base_pairs is not None
+                               else select_pairs(directed, threshold))]
+    else:
+        for (start, end), forward in sorted(directed.items()):
+            if start < end:
+                pair = candidate(forward, directed.get((end, start)), "default")
+                if pair is not None:
+                    defaults[start, end] = pair
+                    degrees.update((start, end))
+        locked = [pair for (a, b), pair in defaults.items() if degrees[a] == degrees[b] == 1]
+    occupied = frozenset(i for pair in locked for i in (pair["start"], pair["end"]))
+
+    if stage_audit is not None:
+        stage_audit["default"] = {
+            "candidates": list(defaults) if not additive else
+            [(min(pair["start"], pair["end"]), max(pair["start"], pair["end"]))
+             for pair in locked],
+        }
+        started = perf_counter()
+
+    # The mapping owns the mask objects for the duration of this image. The
+    # endpoint set and controller settings are fixed for every cached task.
+    cache = {}
+
+    def fill_cache(requests):
+        jobs = {(start, id(mask)): (start, mask) for start, mask in requests
+                if (start, id(mask)) not in cache}
+        if not jobs:
+            return
+        options = dict(continue_probes=continue_probes, arrival_angle=arrival_angle,
+                       branch_lookahead=branch_lookahead, jump_refinement=jump_refinement,
+                       params=params)
+        outcomes = _collect_jobs(
+            image, endpoints, model, bins, size, arrival, max_steps, hypotheses,
+            list(jobs.values()), batch_jobs=batch_jobs, **options,
+        )
+        cache.update((key, directed) for key, (directed, _) in zip(jobs, outcomes))
+
+    referrals = []
+    for (start, end), forward in sorted(directed.items()):
+        if not occupied.isdisjoint((start, end)) or forward["score"] < threshold:
+            continue
+        mask = identity_map.get(start)
+        if mask is None or mask is identity_map.get(end):
+            continue
+        referrals.append((start, end, mask, forward))
+
+    fill_cache((end, mask) for _, end, mask, _ in referrals)
+    shared_options = []
+    for start, end, mask, forward in referrals:
+        backward = cache[end, id(mask)].get((end, start))
+        pair = candidate(forward, backward, "shared")
+        if pair is not None:
+            pair["mask_donor"] = start
+            shared_options.append((pair, forward, backward))
+
+    probabilities = [None] * len(shared_options)
+    if shared_options and (stage2_rows is not None or stage2_scorer is not None):
+        from .stage2_score import features
+
+        counts = Counter(endpoint for pair, _, _ in shared_options
+                         for endpoint in (pair["start"], pair["end"]))
+        inputs = [features(endpoints, identity_map, directed, forward, backward, counts)
+                  for _, forward, backward in shared_options]
+        if stage2_rows is not None:
+            stage2_rows.extend({"donor": pair["start"], "receiver": pair["end"],
+                                "features": row, "bc_score": pair["score"]}
+                               for (pair, _, _), row in zip(shared_options, inputs))
+        if stage2_scorer is not None:
+            probabilities = stage2_scorer.probabilities(inputs)
+
+    recovered = {}
+    for (pair, _, _), probability in zip(shared_options, probabilities, strict=True):
+        edge = tuple(sorted((pair["start"], pair["end"])))
+        if probability is not None:
+            if probability < stage2_threshold:
+                continue
+            pair["stage2_probability"] = probability
+        priority = (pair.get("stage2_probability", 0.0), pair["score"])
+        previous = recovered.get(edge)
+        if previous is None or priority > (previous.get("stage2_probability", 0.0), previous["score"]):
+            recovered[edge] = pair
+
+    # Retain credible but contested default candidates for joint disambiguation.
+    # In additive mode the base selection is fixed; shared pairs may only use
+    # endpoints that are still free.
+    candidates = dict(recovered) if additive else dict(defaults)
+    if not additive:
+        for edge, pair in recovered.items():
+            if edge not in candidates or pair["score"] > candidates[edge]["score"]:
+                candidates[edge] = pair
+    selected = locked + select_pairs(
+        dict(sorted(candidates.items())), threshold, reciprocal=False, occupied=occupied)
+    stats = {"locked_pairs": len(locked), "reverse_tasks": len(cache),
+             "shared_pairs": sum(p["mask_search_stage"] == "shared" for p in selected)}
+    if stage_audit is not None:
+        stage_audit["shared"] = {
+            "searched_endpoints": len({start for start, _ in cache}),
+            "trajectories": len(cache) * hypotheses,
+            "candidates": list(recovered),
+            "seconds": perf_counter() - started,
+        }
+    if not mask_top_k:
+        return selected, stats
+    if stage_audit is not None:
+        started = perf_counter()
+        earlier_jobs = set(cache)
+
+    occupied = frozenset(i for pair in selected for i in (pair["start"], pair["end"]))
+    remaining = sorted(set(range(len(endpoints))) - occupied)
+    alternatives = {}
+    if len(remaining) >= 2:
+        alternatives = search_mask_pairs(
+            remaining, identity_map, mask_candidates, mask_top_k, directed, cache,
+            fill_cache, candidate,
+        )
+    extra = select_pairs(alternatives, threshold, reciprocal=False, occupied=occupied)
+    stats.update(search_tasks=len(cache) - stats["reverse_tasks"], search_pairs=len(extra))
+    if stage_audit is not None:
+        new_jobs = cache.keys() - earlier_jobs
+        stage_audit["search"] = {
+            "searched_endpoints": len({start for start, _ in new_jobs}),
+            "ranked_endpoints": len(remaining) if len(remaining) >= 2 else 0,
+            "trajectories": len(new_jobs) * hypotheses,
+            "candidates": list(alternatives),
+            "seconds": perf_counter() - started,
+        }
+    return selected + extra, stats
+
+
+def search_mask_pairs(remaining, identity_map, mask_candidates, top_k, directed,
+                      cache, fill_cache, make_candidate):
+    """Pair residual endpoints while retaining the evidence from each mask."""
+    from vision.mask_pairing import rank_exit_masks
+
+    endpoints, masks, radius = mask_candidates
+    allowed = set(remaining)
+    edges = {}
+
+    def add(results, mask_index=None):
+        for key, item in results.items():
+            if allowed.issuperset(key):
+                edges.setdefault(key, []).append((item, mask_index))
+
+    requests = []
+    for start in remaining:
+        ranked = rank_exit_masks(endpoints[start], masks, radius)
+        ranked = [index for index in ranked if masks[index] is not identity_map.get(start)]
+        requests.extend((start, masks[index]) for index in ranked[:top_k])
+    fill_cache(requests)
+
+    add(directed)
+    mask_indices = {id(mask): index for index, mask in enumerate(masks)}
+    for (start, mask_id), result in cache.items():
+        if start in allowed:
+            add(result, mask_indices.get(mask_id))
+
+    pairs = {}
+    for (start, end), forward_options in sorted(edges.items()):
+        if start >= end:
+            continue
+        for forward, forward_mask in forward_options:
+            for backward, backward_mask in edges.get((end, start), ()):
+                pair = make_candidate(forward, backward, "search")
+                if pair is None:
+                    continue
+                key = (start, end)
+                if key not in pairs or pair["score"] > pairs[key]["score"]:
+                    pairs[key] = dict(pair, search_masks=[forward_mask, backward_mask])
+    return pairs
 
 
 def rescue_pairs(image: np.ndarray, endpoints: list[dict], model: TracePolicy, bins: int,
@@ -1008,11 +1649,15 @@ def _failed_attempts(audit: list, unpaired: frozenset[int] | None = None) -> lis
 def run_image(image: np.ndarray, endpoints: list[dict], model: TracePolicy, bins: int,
               size: int, arrival: float, max_steps: int, threshold: float,
               hypotheses: int = DEFAULT_HYPOTHESES, *, probe_rescue: bool = False,
-              single_threshold: float | None = None, branch_lookahead: bool = False,
+              single_threshold: float | None = None, mask_share: bool = False,
+              mask_candidates=None, mask_top_k: int = 0, batch_jobs: int = 1,
+              branch_lookahead: bool = False,
               arrival_angle: float | None = 60.0,
               details: dict | None = None,
               identity_map: dict[int, np.ndarray] | None = None,
               jump_refinement: str = "off",
+              mask_share_path_px: float = PROBE_RESCUE_DISTANCE,
+              mask_share_additive: bool = False,
               params: "ControllerParams | None" = None) -> list[dict]:
     """Return selected endpoint pairs and paths in the input RGB image coordinates.
 
@@ -1022,28 +1667,73 @@ def run_image(image: np.ndarray, endpoints: list[dict], model: TracePolicy, bins
     takes an identity map keyed by endpoint index with masks in image coordinates.
     """
     settings = (params or ControllerParams()).resolve()
+    if mask_top_k and (not mask_share or mask_candidates is None):
+        raise ValueError("mask search requires mask sharing and a candidate pool")
+    if mask_share and identity_map is None:
+        raise ValueError("mask sharing requires instance identity masks")
     audit = [] if details is not None else None
     directed = collect_directed(image, endpoints, model, bins, size, arrival, max_steps, hypotheses,
                                 audit=audit, branch_lookahead=branch_lookahead,
                                 arrival_angle=arrival_angle, identity_map=identity_map,
-                                jump_refinement=jump_refinement, params=settings)
-    if settings.pair_path_check:
-        rejected = prune_disagreeing_pairs(directed)
+                                jump_refinement=jump_refinement, params=settings, batch_jobs=batch_jobs)
+    if mask_share and mask_share_additive:
+        if settings.pair_path_check:
+            rejected = prune_disagreeing_pairs(directed)
+            if details is not None:
+                details["pair_path_rejected"] = rejected
+        selected = select_pairs(directed, threshold)
+        if probe_rescue:
+            selected += rescue_pairs(image, endpoints, model, bins, size, arrival, max_steps,
+                                     threshold, hypotheses, directed, selected,
+                                     branch_lookahead=branch_lookahead, identity_map=identity_map,
+                                     jump_refinement=jump_refinement, params=settings)
+        if single_threshold is not None:
+            occupied = frozenset(index for pair in selected
+                                 for index in (pair["start"], pair["end"]))
+            selected += select_pairs(directed, single_threshold, reciprocal=False,
+                                     occupied=occupied)
+        base_count = len(selected)
+        merged, mask_stats = share_mask_pairs(
+            image, endpoints, model, bins, size, arrival, max_steps, threshold,
+            hypotheses, directed, identity_map, arrival_angle=arrival_angle,
+            branch_lookahead=branch_lookahead, jump_refinement=jump_refinement, params=settings,
+            mask_candidates=mask_candidates, mask_top_k=mask_top_k, batch_jobs=batch_jobs,
+            path_agree_px=mask_share_path_px, additive=True, base_pairs=selected,
+        )
+        selected += merged[base_count:]
         if details is not None:
-            details["pair_path_rejected"] = rejected
-    selected = select_pairs(directed, threshold)
-    if probe_rescue:
-        selected += rescue_pairs(image, endpoints, model, bins, size, arrival, max_steps,
-                                 threshold, hypotheses, directed, selected,
-                                 branch_lookahead=branch_lookahead, identity_map=identity_map,
-                                 jump_refinement=jump_refinement, params=settings)
-    if single_threshold is not None:
-        occupied = frozenset(index for pair in selected for index in (pair["start"], pair["end"]))
-        selected += select_pairs(directed, single_threshold, reciprocal=False, occupied=occupied)
+            details["mask_share"] = mask_stats
+    else:
+        if mask_share:
+            selected, mask_stats = share_mask_pairs(
+                image, endpoints, model, bins, size, arrival, max_steps, threshold,
+                hypotheses, directed, identity_map, arrival_angle=arrival_angle,
+                branch_lookahead=branch_lookahead, jump_refinement=jump_refinement, params=settings,
+                mask_candidates=mask_candidates, mask_top_k=mask_top_k, batch_jobs=batch_jobs,
+                path_agree_px=mask_share_path_px,
+            )
+            if details is not None:
+                details["mask_share"] = mask_stats
+        if settings.pair_path_check:
+            rejected = prune_disagreeing_pairs(directed)
+            if details is not None:
+                details["pair_path_rejected"] = rejected
+        if not mask_share:
+            selected = select_pairs(directed, threshold)
+        if probe_rescue:
+            selected += rescue_pairs(image, endpoints, model, bins, size, arrival, max_steps,
+                                     threshold, hypotheses, directed, selected,
+                                     branch_lookahead=branch_lookahead, identity_map=identity_map,
+                                     jump_refinement=jump_refinement, params=settings)
+        if single_threshold is not None:
+            occupied = frozenset(index for pair in selected
+                                 for index in (pair["start"], pair["end"]))
+            selected += select_pairs(directed, single_threshold, reciprocal=False,
+                                     occupied=occupied)
     if details is not None:
         for pair in selected:
             reverse = directed.get((pair["end"], pair["start"]))
-            if reverse is not None and reverse["path"]:
+            if "reverse_path" not in pair and reverse is not None and reverse["path"]:
                 pair["reverse_path"] = reverse["path"]
                 pair["reverse_detail"] = reverse.get("detail") or {}
         used = {index for pair in selected for index in (pair["start"], pair["end"])}

@@ -47,10 +47,11 @@ def cavity(name="hole-cavity"):
     return material
 
 
-def molded_abs(legend_path=None):
+def molded_abs(legend_path=None, *, finish="standard"):
     """暖白 ABS 的细颗粒和粗糙度，印刷区沿用同一基材。"""
     name = "ABS-molded-print" if legend_path else "ABS-molded"
     color = (0.73, 0.745, 0.722)
+    photo_finish = finish in ("photo", "photo-detail", "photo-funnel")
     material, nodes, links = _principled(name, color, 0.38)
     bsdf = nodes["Principled BSDF"]
     bsdf.inputs["Specular IOR Level"].default_value = 0.38
@@ -60,15 +61,57 @@ def molded_abs(legend_path=None):
     noise.inputs["Detail"].default_value = 2.0
     links.new(coord.outputs["Object"], noise.inputs["Vector"])
     roughness = nodes.new("ShaderNodeMapRange")
-    roughness.inputs["To Min"].default_value = 0.31
-    roughness.inputs["To Max"].default_value = 0.45
+    roughness.inputs["To Min"].default_value = 0.44 if photo_finish else 0.31
+    roughness.inputs["To Max"].default_value = 0.62 if photo_finish else 0.45
     links.new(noise.outputs["Fac"], roughness.inputs["Value"])
     links.new(roughness.outputs["Result"], bsdf.inputs["Roughness"])
     bump = nodes.new("ShaderNodeBump")
-    bump.inputs["Strength"].default_value = 0.14
+    bump.inputs["Strength"].default_value = 0.19 if photo_finish else 0.14
     bump.inputs["Distance"].default_value = 0.000024
     links.new(noise.outputs["Fac"], bump.inputs["Height"])
     links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
+
+    surface_color = None
+    if photo_finish:
+        mottling = nodes.new("ShaderNodeTexNoise")
+        mottling.inputs["Scale"].default_value = 145.0
+        mottling.inputs["Detail"].default_value = 3.0
+        links.new(coord.outputs["Object"], mottling.inputs["Vector"])
+        tint = nodes.new("ShaderNodeMixRGB")
+        tint.inputs[1].default_value = (0.53, 0.55, 0.53, 1.0)
+        tint.inputs[2].default_value = (0.68, 0.69, 0.65, 1.0)
+        links.new(mottling.outputs["Fac"], tint.inputs[0])
+        surface_color = tint.outputs["Color"]
+
+    if finish in ("photo-detail", "photo-funnel"):
+        # 细颗粒注塑纹路之上加入不规则的厘米级光泽变化，色差轻于反射变化。
+        sheen_patches = nodes.new("ShaderNodeTexNoise")
+        sheen_patches.inputs["Scale"].default_value = 55.0
+        sheen_patches.inputs["Detail"].default_value = 3.2
+        links.new(coord.outputs["Object"], sheen_patches.inputs["Vector"])
+        reflectance = nodes.new("ShaderNodeMapRange")
+        reflectance.inputs["To Min"].default_value = 0.78
+        reflectance.inputs["To Max"].default_value = 1.0
+        links.new(sheen_patches.outputs["Fac"], reflectance.inputs["Value"])
+        pigment = nodes.new("ShaderNodeMixRGB")
+        pigment.blend_type = "MULTIPLY"
+        pigment.inputs[0].default_value = 0.72
+        links.new(surface_color, pigment.inputs[1])
+        links.new(reflectance.outputs["Result"], pigment.inputs[2])
+        surface_color = pigment.outputs["Color"]
+
+        patch_roughness = nodes.new("ShaderNodeMapRange")
+        patch_roughness.inputs["To Min"].default_value = 0.27
+        patch_roughness.inputs["To Max"].default_value = 0.70
+        links.new(sheen_patches.outputs["Fac"], patch_roughness.inputs["Value"])
+        blend_roughness = nodes.new("ShaderNodeMixRGB")
+        blend_roughness.inputs[0].default_value = 0.70
+        links.new(roughness.outputs["Result"], blend_roughness.inputs[1])
+        links.new(patch_roughness.outputs["Result"], blend_roughness.inputs[2])
+        links.new(blend_roughness.outputs["Color"], bsdf.inputs["Roughness"])
+
+    if surface_color is not None:
+        links.new(surface_color, bsdf.inputs["Base Color"])
 
     if legend_path:
         tex = nodes.new("ShaderNodeTexImage")
@@ -78,10 +121,28 @@ def molded_abs(legend_path=None):
         links.new(uv.outputs["UV"], tex.inputs["Vector"])
         ink = nodes.new("ShaderNodeMixRGB")
         ink.blend_type = "MULTIPLY"
-        ink.inputs[0].default_value = 1.0
+        ink.inputs[0].default_value = 0.76 if photo_finish else 1.0
         ink.inputs[1].default_value = (*color, 1.0)
+        if surface_color is not None:
+            links.new(surface_color, ink.inputs[1])
         links.new(tex.outputs["Color"], ink.inputs[2])
         links.new(ink.outputs["Color"], bsdf.inputs["Base Color"])
+    return material
+
+
+def socket_contact_metal():
+    """镀层夹片的粗糙度变化保留局部高光，亮度由灯光与夹片朝向产生。"""
+    material, nodes, links = _principled("socket contact plated metal", (0.62, 0.61, 0.57), 0.27, 0.82)
+    coordinates = nodes.new("ShaderNodeTexCoord")
+    grain = nodes.new("ShaderNodeTexNoise")
+    grain.inputs["Scale"].default_value = 7800.0
+    grain.inputs["Detail"].default_value = 1.5
+    links.new(coordinates.outputs["Object"], grain.inputs["Vector"])
+    roughness = nodes.new("ShaderNodeMapRange")
+    roughness.inputs["To Min"].default_value = 0.18
+    roughness.inputs["To Max"].default_value = 0.37
+    links.new(grain.outputs["Fac"], roughness.inputs["Value"])
+    links.new(roughness.outputs["Result"], nodes["Principled BSDF"].inputs["Roughness"])
     return material
 
 

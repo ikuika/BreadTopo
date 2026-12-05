@@ -27,6 +27,7 @@ import torch
 from torch.utils.data import Dataset
 
 from .colors import is_low_chroma
+from .future_path import future_waypoints
 from .geometry import (
     ACTION_DIRS, ACTIONS, CROP_SIZE, JUMP, TERMINATE, backtrack_history, crop_matrix,
     direction_bin, direction_residual, direction_vector, drifted_history, expert_actions, heading_at, hint_map,
@@ -77,7 +78,7 @@ class TraceDataset(Dataset):
                  seed: int = 0, bins: int = ACTION_DIRS, perturb_history: bool = True,
                  corrections: Path | None = None, correction_ratio: float = 0.35,
                  focused_correction_ratio: float = 0.0, correction_resample: bool = True,
-                 both_directions: bool = False,
+                 correction_extra: bool = False, both_directions: bool = False,
                  crossing_hard: bool = False, crossing_ratio: float = 0.8,
                  crossing_repeat: int = 1, crossing_radius: float = 4.0,
                  crossing_min_angle: float = 12.0, crossing_max_angle: float = 60.0,
@@ -91,11 +92,14 @@ class TraceDataset(Dataset):
                  identity_channel: bool = False, identity_mask_mix: float = 0.0,
                  backtrack_ratio: float = 0.0, walk_residual: bool = False,
                  identity_dropout: float = 0.0, identity_gap: float = 0.0,
-                 identity_neighbor: float = 0.0):
+                 identity_neighbor: float = 0.0, future_horizon: int = 0):
         self.size = size
         self.step = step
         self.bins = bins
         self.walk_residual = walk_residual
+        if future_horizon < 0:
+            raise ValueError("future_horizon 不能为负")
+        self.future_horizon = future_horizon
         if walk_residual and (bins < ACTION_DIRS or corrections is not None):
             raise ValueError("桶内残差需要至少 16 桶和量化前的专家折线，暂不支持旧纠偏标签")
         # 标签先按不低于 16 的桶数生成：8 桶由 16 桶合并而来，32 桶直接按 32 桶标注。
@@ -166,6 +170,7 @@ class TraceDataset(Dataset):
         self.corrections: dict[str, list[dict]] = {}
         self.correction_ratio = correction_ratio
         self.correction_resample = correction_resample
+        self.correction_extra = correction_extra
         self.epoch = 0
         self.focused_corrections: dict[str, list[dict]] = {}
         self.focused_correction_ratio = focused_correction_ratio
@@ -176,9 +181,30 @@ class TraceDataset(Dataset):
                     sample = json.loads(line)
                     if sample["image"] not in images:
                         raise ValueError(f"纠偏样本不在训练索引中: {sample['image']}")
+                    if future_horizon:
+                        # 纠偏状态不在真值折线上，未来点必须在采集时按投影里程算好。
+                        future = sample.get("future")
+                        if (future is None or len(future) != future_horizon
+                                or any(len(point) != 2 for point in future)):
+                            raise ValueError(
+                                f"未来路径训练需要纠偏样本带 horizon={future_horizon} 的 "
+                                f"future 字段: {sample['image']}")
                     self.corrections.setdefault(sample["image"], []).append(sample)
                     if "switch_anchor" in sample:
                         self.focused_corrections.setdefault(sample["image"], []).append(sample)
+        # 额外样本模式：纠偏状态作为独立条目追加，不替换普通状态，
+        # 保证正常状态的全量监督不被压缩。
+        self.correction_entries: list[tuple[int, int]] = []
+        if correction_extra and self.corrections:
+            line_by_image: dict[str, int] = {}
+            for line_index, record in enumerate(self.lines):
+                line_by_image.setdefault(record["image"], line_index)
+            for image, sample_list in self.corrections.items():
+                line_index = line_by_image.get(image)
+                if line_index is not None:
+                    self.correction_entries.extend(
+                        (line_index, correction_index)
+                        for correction_index in range(len(sample_list)))
         self.entries: list[tuple[int, int]] = []
         self.weights: list[float] = []
         for line_index, record in enumerate(self.lines):
@@ -305,7 +331,7 @@ class TraceDataset(Dataset):
         return cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2RGB)
 
     def __len__(self) -> int:
-        return len(self.entries)
+        return len(self.entries) + len(self.correction_entries)
 
     def _load_image(self, path: str) -> np.ndarray:
         if not hasattr(self, "_cache"):
@@ -424,9 +450,16 @@ class TraceDataset(Dataset):
         return self.training and (corrections or identity)
 
     def __getitem__(self, index: int) -> dict:
-        line_index, action_index = self.entries[index]
-        record = self.lines[line_index]
-        action = record["actions"][action_index]
+        extra = index >= len(self.entries)
+        if extra:
+            line_index, correction_index = self.correction_entries[index - len(self.entries)]
+            record = self.lines[line_index]
+            action_index = 0
+            action = record["actions"][0]
+        else:
+            line_index, action_index = self.entries[index]
+            record = self.lines[line_index]
+            action = record["actions"][action_index]
         points = record["points_array"]
         image = self._load_image(record["image"])
 
@@ -439,8 +472,10 @@ class TraceDataset(Dataset):
         crossing = None
         correction = None
         used_crossing = False
-        samples = self.corrections.get(record["image"])
-        if samples and self.training:
+        if extra:
+            correction = self.corrections[record["image"]][correction_index]
+        samples = None if extra else self.corrections.get(record["image"])
+        if samples and self.training and not self.correction_extra:
             # 固定种子会让同一批纠偏样本被反复抽中、其余永远见不到（实测 v2c 只有
             # 45.7% 的纠偏状态进过训练）。按 epoch 换种子让全部纠偏逐步覆盖。
             # epoch 由训练循环 set_epoch 写入；worker 需每轮重建才能看到新值。
@@ -514,7 +549,7 @@ class TraceDataset(Dataset):
             history = history[-keep:]
 
         # 冷启动：起步阶段高概率清空路径通道，逼模型只靠 RGB/热图判断出线方向。
-        cold_start = (self.training and not used_crossing
+        cold_start = (self.training and not used_crossing and not extra
                       and action_index < self.start_actions
                       and generator.random() < self.cold_start_ratio)
         path_canvas = np.zeros((self.size, self.size), dtype=np.uint8)
@@ -555,6 +590,11 @@ class TraceDataset(Dataset):
                                          label, self.bins)
                       if label < self.bins else (0.0, 1.0))
             sample["walk_residual"] = torch.tensor(target, dtype=torch.float32)
+        if self.future_horizon:
+            sample["future"] = (
+                torch.tensor(correction["future"], dtype=torch.float32) if correction is not None
+                else torch.from_numpy(
+                    future_waypoints(points, action["pos"], matrix, self.future_horizon, self.size)))
         return sample
 
 
@@ -567,7 +607,12 @@ class GroupedSampler(torch.utils.data.Sampler[int]):
 
     def __init__(self, dataset: "TraceDataset", seed: int = 0):
         self.groups: dict[int, list[int]] = {}
-        for index, (line_index, _) in enumerate(dataset.entries):
+        entries = len(dataset.entries)
+        for index in range(len(dataset)):
+            if index < entries:
+                line_index = dataset.entries[index][0]
+            else:
+                line_index = dataset.correction_entries[index - entries][0]
             self.groups.setdefault(line_index, []).append(index)
         self.seed = seed
         self.epoch = 0

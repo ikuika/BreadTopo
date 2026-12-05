@@ -6,6 +6,14 @@ import json
 from pathlib import Path
 
 
+def record_split(record: dict, val_group: int = 6, test_group: int = 7) -> str:
+    """单条索引记录属于哪个划分：显式 split 优先，缺省时沿用 group 6/7 旧规则。"""
+    if "split" in record:
+        return str(record["split"])
+    group = record.get("group")
+    return "test" if group == test_group else "val" if group == val_group else "train"
+
+
 def split_index(index: Path, out_dir: Path, val_group: int = 6, test_group: int = 7) -> dict:
     explicit_splits = None
     with index.open(encoding="utf-8") as handle:
@@ -30,11 +38,7 @@ def split_index(index: Path, out_dir: Path, val_group: int = 6, test_group: int 
     with index.open(encoding="utf-8") as handle:
         for line in handle:
             record = json.loads(line)
-            if explicit_splits:
-                name = record["split"]
-            else:
-                group = record.get("group")
-                name = "test" if group == test_group else "val" if group == val_group else "train"
+            name = record_split(record, val_group, test_group)
             handles[name].write(line)
             counts[name] += 1
     for handle in handles.values():

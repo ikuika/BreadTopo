@@ -53,6 +53,7 @@ class Jumper:
     parts: dict
     instance_id: int = 1
     loop: float = 0.0
+    nominal_length_mm: float | None = None
 
 
 def _length(points):
@@ -120,7 +121,7 @@ def _endpoint(hole, mouth, rng, height, width, spec, rail_recess):
 
 
 def _choose_route(spec, world_holes, hole_ids, rng, height, width, rail_recess,
-                  hairpin_ratio=0.0, min_bend_radius_mm=None):
+                  hairpin_ratio=0.0, min_bend_radius_mm=None, wire_lengths_mm=None):
     fixed = None
     if hole_ids is not None:
         if len(hole_ids) != 2 or hole_ids[0] == hole_ids[1]:
@@ -130,17 +131,20 @@ def _choose_route(spec, world_holes, hole_ids, rng, height, width, rail_recess,
             fixed = [by_id[hole_id] for hole_id in hole_ids]
         except KeyError as error:
             raise ValueError(f"未知孔位 {error.args[0]}") from error
+    stock = FREE_LENGTHS_MM if wire_lengths_mm is None else wire_lengths_mm
+    slack_limit = 3.3 if wire_lengths_mm is None else None
     for _ in range(250):
         pair = fixed if fixed is not None else rng.sample(world_holes, 2)
         span = math.dist(pair[0][1][:2], pair[1][1][:2])
-        lengths = [length for length in FREE_LENGTHS_MM if span + 6 < length < span * 3.3]
+        lengths = routing.eligible_wire_lengths(span, stock, max_slack_ratio=slack_limit)
         if not lengths:
             if fixed is not None:
                 break
             continue
         endpoints = tuple(_endpoint(hole, mouth, rng, height, width, spec, rail_recess)
                           for hole, mouth in pair)
-        length = rng.choice(lengths) * rng.uniform(0.985, 1.015)
+        nominal_length = rng.choice(lengths)
+        length = nominal_length * rng.uniform(0.985, 1.015)
         loop = 0.0
         if hairpin_ratio > 0 and rng.random() < hairpin_ratio:
             # 发夹族：先背离对端绕环再折返，半径门槛放松到照片量级。
@@ -165,7 +169,7 @@ def _choose_route(spec, world_holes, hole_ids, rng, height, width, rail_recess,
                 min_radius_mm=min_bend_radius_mm,
             )
         if result is not None:
-            return endpoints, *result, loop
+            return endpoints, *result, loop, nominal_length
     description = "、".join(hole_ids) if fixed is not None else spec.name
     raise ValueError(f"{description} 无法用当前线长和弯曲半径约束生成跳线")
 
@@ -236,14 +240,16 @@ def build_jumper(spec, rng, hole_ids=None, *, rail_recess=True):
 
 
 def _build_jumper(spec, rng, world_holes, hole_ids, rail_recess, instance_id, *, color=None,
-                  height_range=None, hairpin_ratio=0.0, min_bend_radius_mm=None):
+                  height_range=None, hairpin_ratio=0.0, min_bend_radius_mm=None,
+                  wire_lengths_mm=None):
     if min(spec.hole_bore, spec.hole_mouth) < 0.76:
         raise ValueError("板型孔径不足以留出旋转后的公针间隙")
     height, width = rng.uniform(*(height_range or (11.8, 12.8))), rng.uniform(2.43, 2.54)
     diameter = rng.uniform(1.08, 1.37)
-    endpoints, route, bend_radius, loop = _choose_route(
+    endpoints, route, bend_radius, loop, nominal_length = _choose_route(
         spec, world_holes, hole_ids, rng, height, width, rail_recess,
         hairpin_ratio=hairpin_ratio, min_bend_radius_mm=min_bend_radius_mm,
+        wire_lengths_mm=wire_lengths_mm,
     )
     color = color or rng.choice(tuple(COLORS))
     jacket_material, jacket_nodes, _ = _principled(
@@ -262,7 +268,7 @@ def _build_jumper(spec, rng, world_holes, hole_ids, rail_recess, instance_id, *,
     centerline = [endpoints[0].wire_exit_mm, *(tuple(p) for p in route[1:-1]), endpoints[1].wire_exit_mm]
     return Jumper(
         endpoints, centerline, _length(route), bend_radius, diameter, color, width, parts, instance_id,
-        loop=loop,
+        loop=loop, nominal_length_mm=nominal_length if wire_lengths_mm is not None else None,
     )
 
 
@@ -305,7 +311,7 @@ def _crossing_plan(world_holes, count, rng, ratio):
 
 def build_jumpers(spec, rng, count, hole_pairs=None, *, rail_recess=True, board_surface=None,
                   same_color_ratio=0.0, crossing_ratio=0.0, occupied_holes=(), obstacles=(),
-                  hairpin_ratio=0.0, min_bend_radius_mm=None):
+                  hairpin_ratio=0.0, min_bend_radius_mm=None, wire_lengths_mm=None):
     """为同一板放置多根线，每个孔只接一个公针。
 
     hole_pairs 按实例顺序指定孔对。board_surface 可传板体世界坐标 BVH，用于
@@ -349,6 +355,7 @@ def build_jumpers(spec, rng, count, hole_pairs=None, *, rail_recess=True, board_
                         spec, rng, available, holes, rail_recess, instance_id,
                         color=tone, height_range=span,
                         hairpin_ratio=hairpin_ratio, min_bend_radius_mm=min_bend_radius_mm,
+                        wire_lengths_mm=wire_lengths_mm,
                     )
                     surface = collision_surface(candidate)
                     if ((board_surface is not None and surface.overlap(board_surface)) or

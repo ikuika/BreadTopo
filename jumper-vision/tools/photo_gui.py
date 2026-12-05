@@ -570,15 +570,18 @@ def recognize(image, request: dict, cache: dict | None = None) -> dict:
                  if item.get("model_id") == "jumper-seg-b1-v1"), None,
             )
         else:
-            upright_checkpoint = _internal_photo_models().run_checkpoint("seg4k-s1280")
+            development_models = _internal_photo_models()
+            upright_checkpoint = development_models.run_checkpoint(development_models.UPRIGHT_SEG_RUN_ID)
     else:
         upright_checkpoint = None
-    policy_mask_input = next((item.get("mask_input") for item in _STATE["policy"]
-                              if item["path"] == request.get("policy_model")), None)
+    policy = next((item for item in _STATE["policy"]
+                   if item["path"] == request.get("policy_model")), {})
+    if _STATE["public_mode"] and request.get("route") == "bc" and policy.get("bc_preset"):
+        request = {**request, "bc_preset": policy["bc_preset"]}
     result = photo_pipeline.recognize(
         image, request, default_device=_STATE["device"], default_seg_iou=_STATE["seg_iou"],
         upright_seg_checkpoint=upright_checkpoint, render_data=render_data,
-        policy_mask_input=policy_mask_input,
+        policy_mask_input=policy.get("mask_input"),
     )
     style = _overlay_style(request)
     overlay = _render_overlay(
@@ -1107,7 +1110,7 @@ vertical-align:baseline;box-shadow:0 0 0 1px rgba(255,255,255,.16) inset}
                   <span class="val" id="segConfVal">0.25</span>
                 </div>
                 <input id="segConf" type="range" min="0.05" max="0.9" step="0.05" value="0.25">
-                <label class="check"><input id="segUpright" type="checkbox"><span>自动纠正 B1 分割方向<i class="info" tabindex="0" data-tip="B1 分割模型按横向摆放的面包板训练。若照片中的孔列接近竖直，会先临时旋转图像再分割，并将结果映射回原图。仅适用于 seg4k-s1280，且需要使用 lattice 孔位识别并确认列锚点。">i</i></span></label>
+                <label class="check"><input id="segUpright" type="checkbox"><span>自动纠正 B1 分割方向<i class="info" tabindex="0" data-tip="B1 分割模型按横向摆放的面包板训练。若照片中的孔列接近竖直，会先临时旋转图像再分割，并将结果映射回原图。该选项需要受支持的跳线分割权重、格点孔位识别及已确认的列锚点。">i</i></span></label>
               </div>
               <div class="field">
                 <div class="field-top">
@@ -1932,6 +1935,7 @@ async function loadModels() {
     };
     ["segModel", "poseModel", "policyModel", "identitySegModel"].forEach(restore);
     routePlugins.forEach((plugin) => plugin.loadModels && plugin.loadModels({data, fill, restore}));
+    window.dispatchEvent(new Event("mv:models-loaded"));
     if (prefs.segUpright == null) $("segUpright").checked = data.seg_upright === true;
     buildDevices(data.devices, prefs.device || data.device_pref || data.device,
                  data.auto_device);

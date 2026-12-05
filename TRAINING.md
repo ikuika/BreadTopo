@@ -96,3 +96,27 @@ PYTHONPATH="$source_dir" "$source_dir/.venv/bin/python" -m mvctl --public-traini
 这条命令对应 BC 1.1 的训练配方：六通道输入包含 RGB、历史路径、候选出口热图和目标线实例掩膜；32 个方向桶之外还有跳跃与停止动作。`--identity-dropout` 与 `--identity-gap` 训练时扰动身份掩膜，以降低策略对完美掩膜的依赖。命令刻意不传 `--init-weights`，所以模型从随机初始化开始。
 
 该命令与 1.1 记录一致，使用 Intel XPU；如果改用 CPU 或 CUDA，训练可以继续运行，但权重可能因设备与软件版本而不同。训练只读取 train 和 val。1.1 的 checkpoint 在最终 test 前预先固定为第 3 轮；其他重训应按预先确定的规则使用 val 选 checkpoint，不要在反复比较时使用 test。BC 1.1 的最终合成测试结果为严格孔对 F1 **0.7524**（94 张图），使用真值板面孔位、预测端点和预测实例掩膜。旧发行版 F1 为 0.7771；1.1 相对它的差值为 −2.47 个百分点，95% 区间为 −5.42 至 +0.45 个百分点（配对 bootstrap 100,000 次，种子 `20261202`）。该区间衡量固定测试图像上的不确定性，不涵盖随机种子带来的训练差异。
+
+### 训练跳线追踪策略 2.0 的路径预测头
+
+从跳线追踪策略公开发行版 **1.0** 的固定快照 `3ec1c3569cf5a8ade49119e44074c3a19da9aa3f`
+取得 `model.pt`，核对 SHA-256 为
+`c7afb9a751e93483bdeeb979f5216371261e068afc463b16fa1865b1f31870a5`。
+沿用上面的 `source_dir`、`dataset_dir`、`output_dir`，为本次运行设置独立输出目录，
+令 `parent_policy` 指向核验过的绝对权重路径。从数据包根目录执行：
+
+```bash
+mkdir -p "$output_dir/checkpoints" "$output_dir/record"
+cd "$dataset_dir"
+cat index/train.jsonl index/val.jsonl > "$output_dir/input.jsonl"
+PYTHONPATH="$source_dir" "$source_dir/.venv/bin/python" -m mvctl --public-training train bc \
+  --index "$output_dir/input.jsonl" --out "$output_dir/checkpoints" \
+  --init-weights "$parent_policy" --future-path --future-horizon 4 \
+  --bins 32 --center 5 --identity-channel --mask-input instance \
+  --epochs 8 --batch 256 --workers 8 --lr 0.0003 --seed 0 --device cuda \
+  --record-dir "$output_dir/record"
+```
+
+索引内的标记保留训练与验证的边界。该配方只训练路径头，并按 val 路径 Smooth L1
+损失写入 `best.pt`。公开数据以整理后索引为输入，训练当时的逐图片字节没有记录。
+配套的 2.0 推理源码包自动启用路径预测和反向追踪补配。
